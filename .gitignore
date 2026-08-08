@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.egg-info/
+.eggs/
+
+# 로컬 Python 환경과 비밀 설정
+/.venv/
+/venv/
+/env/
+.env
+.env.*
+!.env.example
+
+# 로컬 도구 설정
+.claude/
+.agents/
+.codegraph/
+.omo/
+.debug-journal.md
+
+# 편집기·운영체제 메타데이터
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 빌드 산출물
+build/
+dist/
+*.spec
+
+# 실행 중 생성되는 데이터
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.part
+
+# 캡처 출력 (프로젝트 안에 출력 폴더를 둘 경우의 날짜 폴더)
+/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]/
+results.csv

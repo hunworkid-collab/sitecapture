@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "site-capture"
+version = "0.2.0"
+description = "Chrome CDP 기반 Google site 검색결과 본문 캡처 GUI"
+requires-python = ">=3.11"
+dependencies = [
+  "websocket-client>=1.8.0,<2.0",
+  "PySide6>=6.8.0,<7.0",
+]
+
+[project.optional-dependencies]
+build = ["PyInstaller>=6.0,<7.0"]
+
+[project.scripts]
+site-capture = "site_capture.cli:main"
+site-capture-gui = "site_capture.app:main"
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+
+[tool.setuptools.package-data]
+site_capture = ["resources/fonts/a2z/*.ttf"]
