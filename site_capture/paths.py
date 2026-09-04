@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import os
 import platform
 import re
 import unicodedata
-import uuid
 from datetime import datetime
 from pathlib import Path
+
+from PySide6.QtCore import QStandardPaths
 
 _INVALID_WINDOWS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1F]')
 _WHITESPACE = re.compile(r"\s+")
@@ -24,39 +24,11 @@ _RESERVED_WINDOWS_NAMES = {
 }
 
 
-class _GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", ctypes.c_ulong),
-        ("Data2", ctypes.c_ushort),
-        ("Data3", ctypes.c_ushort),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-    @classmethod
-    def from_string(cls, value: str) -> "_GUID":
-        item = uuid.UUID(value)
-        data4 = (ctypes.c_ubyte * 8).from_buffer_copy(item.bytes[8:])
-        return cls(item.time_low, item.time_mid, item.time_hi_version, data4)
-
-
 def downloads_directory() -> Path:
-    if platform.system().lower() == "windows":
-        # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
-        try:
-            folder_id = _GUID.from_string("374DE290-123F-4565-9164-39C4925E467B")
-            path_pointer = ctypes.c_wchar_p()
-            result = ctypes.windll.shell32.SHGetKnownFolderPath(  # type: ignore[attr-defined]
-                ctypes.byref(folder_id), 0, None, ctypes.byref(path_pointer)
-            )
-            if result == 0 and path_pointer.value:
-                path = Path(path_pointer.value)
-                ctypes.windll.ole32.CoTaskMemFree(  # type: ignore[attr-defined]
-                    ctypes.cast(path_pointer, ctypes.c_void_p)
-                )
-                return path
-        except Exception:
-            pass
-    return Path.home() / "Downloads"
+    location = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.DownloadLocation
+    )
+    return Path(location) if location else Path.home() / "Downloads"
 
 
 def display_path(path: Path) -> str:

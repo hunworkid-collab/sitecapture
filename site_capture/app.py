@@ -8,14 +8,13 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QLockFile
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from site_capture.gui.main_window import MainWindow
 from site_capture.paths import application_data_directory
 from site_capture.persistence import JobRepository
-from site_capture.single_instance import SingleInstanceLock
 
 
 _A2Z_REGULAR_FONT_PATH: Final = (
@@ -94,15 +93,17 @@ def main() -> int:
     app.setFont(QFont(load_a2z_font()))
     app.setStyle("Fusion")
     install_exception_handler()
-    instance_lock = SingleInstanceLock(application_data_directory())
+    data_directory = application_data_directory()
+    data_directory.mkdir(parents=True, exist_ok=True)
+    instance_lock = QLockFile(str(data_directory / "site-capture.lock"))
+    if not instance_lock.tryLock(0):
+        QMessageBox.information(
+            None,
+            "Site Capture",
+            "Site Capture가 이미 실행 중입니다.",
+        )
+        return 0
     try:
-        if not instance_lock.acquire():
-            QMessageBox.information(
-                None,
-                "Site Capture",
-                "Site Capture가 이미 실행 중입니다.",
-            )
-            return 0
         try:
             recover_interrupted_runs()
         except (OSError, sqlite3.Error) as exc:
@@ -117,7 +118,7 @@ def main() -> int:
         window.show()
         return app.exec()
     finally:
-        instance_lock.close()
+        instance_lock.unlock()
 
 
 if __name__ == "__main__":
