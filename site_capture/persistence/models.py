@@ -31,44 +31,18 @@ class StoredJobStatus(str, Enum):
     NO_RESULTS_CAPTURED = "no_results_captured"
     FAILED = "failed"
     CANCELLED = "cancelled"
-    SKIPPED_EXISTING = "skipped_existing"
-
-
-@dataclass(frozen=True, slots=True)
-class StoredRun:
-    id: str
-    title: str
-    status: RunStatus
-    total_jobs: int
-    completed_jobs: int
-    succeeded_jobs: int
-    failed_jobs: int
-    cancelled_jobs: int
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    finished_at: str | None
-    last_message: str
 
 
 @dataclass(frozen=True, slots=True)
 class StoredJob:
     id: str
-    run_id: str
     sequence: int
-    keyword_index: int
     keyword_original: str
     keyword_normalized: str
     domain: str
     query: str
     status: StoredJobStatus
-    attempts: int
     max_attempts: int
-    screenshot_path: str
-    metadata_path: str
-    page_state: str
-    last_error_type: str
-    last_error_message: str
 
 
 def utc_now_text() -> str:

@@ -40,6 +40,10 @@ class PersistenceSchemaTests(unittest.TestCase):
         self.assertIn("idx_jobs_run_status_sequence", indexes)
         self.assertNotIn("idx_jobs_retry_due", indexes)
         self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertFalse(
+            {"attempts", "captured_at", "sha256", "last_error_type"}
+            & {row[1] for row in connection.execute("PRAGMA table_info(jobs)")}
+        )
         connection.close()
 
     def test_repository_migrates_retry_wait_job_without_events_table(self) -> None:
@@ -105,8 +109,17 @@ class PersistenceSchemaTests(unittest.TestCase):
             finally:
                 migrated.close()
             self.assertNotIn("events", tables)
-            self.assertNotIn("retryable", columns)
-            self.assertNotIn("next_attempt_at", columns)
+            self.assertFalse(
+                {
+                    "retryable",
+                    "next_attempt_at",
+                    "attempts",
+                    "captured_at",
+                    "sha256",
+                    "last_error_type",
+                }
+                & columns
+            )
 
     def test_schema_rejects_duplicate_job_sequence_per_run(self) -> None:
         connection = sqlite3.connect(":memory:")

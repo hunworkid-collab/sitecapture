@@ -17,7 +17,7 @@ def find_resumable_run_id(connection: sqlite3.Connection) -> str | None:
 
 def cancel_unfinished_jobs(connection: sqlite3.Connection, run_id: str, now: str) -> None:
     connection.execute(
-        "UPDATE jobs SET status = ?, updated_at = ?, finished_at = ? "
+        "UPDATE jobs SET status = ?, updated_at = ? "
         "WHERE run_id = ? AND status IN ('pending', 'running')",
-        (StoredJobStatus.CANCELLED.value, now, now, run_id),
+        (StoredJobStatus.CANCELLED.value, now, run_id),
     )

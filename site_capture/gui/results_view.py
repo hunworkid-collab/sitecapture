@@ -40,7 +40,6 @@ _DB_STATUS_TEXT = {
     "no_results_captured": "결과 없음",
     "failed": "실패",
     "cancelled": "중단",
-    "skipped_existing": "기존 파일",
 }
 _MAX_REASON_LENGTH: Final = 96
 

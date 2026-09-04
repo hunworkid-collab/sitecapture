@@ -9,14 +9,10 @@ JOBS_TABLE_SQL: Final = (
     "id TEXT PRIMARY KEY, run_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence >= 1), "
     "keyword_index INTEGER NOT NULL CHECK (keyword_index >= 1), keyword_original TEXT NOT NULL, "
     "keyword_normalized TEXT NOT NULL, domain TEXT NOT NULL, query TEXT NOT NULL, "
-    "status TEXT NOT NULL CHECK (status IN ('pending','running','success','no_results_captured','failed','cancelled','skipped_existing')), "
-    "attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), "
+    "status TEXT NOT NULL CHECK (status IN ('pending','running','success','no_results_captured','failed','cancelled')), "
     "max_attempts INTEGER NOT NULL DEFAULT 2 CHECK (max_attempts >= 1), "
-    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, "
-    "captured_at TEXT, page_state TEXT NOT NULL DEFAULT '', search_url TEXT NOT NULL DEFAULT '', "
-    "screenshot_path TEXT NOT NULL DEFAULT '', metadata_path TEXT NOT NULL DEFAULT '', capture_selector TEXT NOT NULL DEFAULT '', "
-    "capture_x REAL, capture_y REAL, capture_width REAL, capture_height REAL, png_width INTEGER, png_height INTEGER, "
-    "sha256 TEXT NOT NULL DEFAULT '', last_error_type TEXT NOT NULL DEFAULT '', last_error_message TEXT NOT NULL DEFAULT '', "
+    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+    "screenshot_path TEXT NOT NULL DEFAULT '', last_error_message TEXT NOT NULL DEFAULT '', "
     "FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE, UNIQUE (run_id, sequence)); "
 )
 SCHEMA_SQL: Final = (

@@ -73,17 +73,13 @@ class JobRepository:
         connection.executescript(JOBS_TABLE_SQL)
         columns = (
             "id, run_id, sequence, keyword_index, keyword_original, keyword_normalized, domain, query, "
-            "status, attempts, max_attempts, created_at, updated_at, started_at, finished_at, captured_at, "
-            "page_state, search_url, screenshot_path, metadata_path, capture_selector, capture_x, capture_y, "
-            "capture_width, capture_height, png_width, png_height, sha256, last_error_type, last_error_message"
+            "status, max_attempts, created_at, updated_at, screenshot_path, last_error_message"
         )
         connection.execute(
             f"INSERT INTO jobs ({columns}) "
             "SELECT id, run_id, sequence, keyword_index, keyword_original, keyword_normalized, domain, query, "
-            "CASE WHEN status = 'retry_wait' THEN 'pending' ELSE status END, attempts, max_attempts, "
-            "created_at, updated_at, started_at, finished_at, captured_at, page_state, search_url, screenshot_path, "
-            "metadata_path, capture_selector, capture_x, capture_y, capture_width, capture_height, png_width, "
-            "png_height, sha256, last_error_type, last_error_message FROM jobs_v1"
+            "CASE WHEN status = 'retry_wait' THEN 'pending' ELSE status END, max_attempts, "
+            "created_at, updated_at, screenshot_path, last_error_message FROM jobs_v1"
         )
         connection.execute("DROP TABLE jobs_v1")
 
@@ -114,7 +110,7 @@ class JobRepository:
         placeholders = ",".join("?" for _ in active_statuses)
         with self._db() as connection:
             connection.execute(
-                f"UPDATE jobs SET status = ?, started_at = NULL, updated_at = ? "
+                f"UPDATE jobs SET status = ?, updated_at = ? "
                 f"WHERE run_id IN (SELECT id FROM runs WHERE status IN ({placeholders})) "
                 "AND status = ?",
                 (
@@ -154,17 +150,15 @@ class JobRepository:
     def pending_jobs(self, run_id: str) -> list[StoredJob]:
         with self._db() as connection:
             rows = connection.execute(
-                "SELECT id, run_id, sequence, keyword_index, keyword_original, keyword_normalized, domain, query, status, attempts, max_attempts, screenshot_path, metadata_path, page_state, last_error_type, last_error_message "
+                "SELECT id, sequence, keyword_original, keyword_normalized, domain, query, status, max_attempts "
                 "FROM jobs WHERE run_id = ? AND status IN ('pending', 'running') ORDER BY sequence",
                 (run_id,),
             ).fetchall()
         return [
             StoredJob(
-                id=str(row["id"]), run_id=str(row["run_id"]), sequence=int(row["sequence"]), keyword_index=int(row["keyword_index"]),
+                id=str(row["id"]), sequence=int(row["sequence"]),
                 keyword_original=str(row["keyword_original"]), keyword_normalized=str(row["keyword_normalized"]), domain=str(row["domain"]), query=str(row["query"]),
-                status=StoredJobStatus(str(row["status"])), attempts=int(row["attempts"]), max_attempts=int(row["max_attempts"]),
-                screenshot_path=str(row["screenshot_path"]), metadata_path=str(row["metadata_path"]),
-                page_state=str(row["page_state"]), last_error_type=str(row["last_error_type"]), last_error_message=str(row["last_error_message"]),
+                status=StoredJobStatus(str(row["status"])), max_attempts=int(row["max_attempts"]),
             )
             for row in rows
         ]
@@ -195,8 +189,8 @@ class JobRepository:
         now = utc_now_text()
         with self._db() as connection:
             connection.execute(
-                "UPDATE jobs SET status = ?, attempts = attempts + 1, started_at = ?, updated_at = ?, last_error_type = '', last_error_message = '' WHERE id = ?",
-                (StoredJobStatus.RUNNING.value, now, now, job_id),
+                "UPDATE jobs SET status = ?, updated_at = ?, last_error_message = '' WHERE id = ?",
+                (StoredJobStatus.RUNNING.value, now, job_id),
             )
 
     def mark_job_success(self, job_id: str, result: CaptureResult) -> None:
@@ -205,8 +199,8 @@ class JobRepository:
         now = utc_now_text()
         with self._db() as connection:
             connection.execute(
-                "UPDATE jobs SET status = ?, updated_at = ?, finished_at = ?, captured_at = ?, page_state = ?, search_url = ?, screenshot_path = ?, metadata_path = ?, capture_selector = ?, capture_x = ?, capture_y = ?, capture_width = ?, capture_height = ?, png_width = ?, png_height = ?, sha256 = ? WHERE id = ?",
-                (status.value, now, now, result.captured_at, result.state.value, result.search_url, str(result.path), str(result.metadata_path or ""), result.rect.selector, result.rect.x, result.rect.y, result.rect.width, result.rect.height, result.png_width, result.png_height, result.sha256, job_id),
+                "UPDATE jobs SET status = ?, updated_at = ?, screenshot_path = ? WHERE id = ?",
+                (status.value, now, str(result.path), job_id),
             )
             self._refresh_counts(connection, run_id)
 
@@ -215,8 +209,8 @@ class JobRepository:
         now = utc_now_text()
         with self._db() as connection:
             connection.execute(
-                "UPDATE jobs SET status = ?, updated_at = ?, finished_at = ?, last_error_type = ?, last_error_message = ? WHERE id = ?",
-                (StoredJobStatus.FAILED.value, now, now, type(error).__name__, str(error), job_id),
+                "UPDATE jobs SET status = ?, updated_at = ?, last_error_message = ? WHERE id = ?",
+                (StoredJobStatus.FAILED.value, now, str(error), job_id),
             )
             self._refresh_counts(connection, run_id)
 
@@ -266,8 +260,8 @@ class JobRepository:
     def _refresh_counts(connection: sqlite3.Connection, run_id: str) -> None:
         row = connection.execute(
             "SELECT COUNT(*) AS total, "
-            "SUM(CASE WHEN status IN ('success', 'no_results_captured', 'failed', 'cancelled', 'skipped_existing') THEN 1 ELSE 0 END) AS completed, "
-            "SUM(CASE WHEN status IN ('success', 'no_results_captured', 'skipped_existing') THEN 1 ELSE 0 END) AS succeeded, "
+            "SUM(CASE WHEN status IN ('success', 'no_results_captured', 'failed', 'cancelled') THEN 1 ELSE 0 END) AS completed, "
+            "SUM(CASE WHEN status IN ('success', 'no_results_captured') THEN 1 ELSE 0 END) AS succeeded, "
             "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, "
             "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled "
             "FROM jobs WHERE run_id = ?",
@@ -314,7 +308,6 @@ class JobRepository:
                 UPDATE jobs
                 SET
                     status = ?,
-                    started_at = NULL,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -331,8 +324,7 @@ class JobRepository:
             cursor = connection.execute(
                 """
                 UPDATE jobs
-                SET status = ?, started_at = NULL, finished_at = NULL,
-                    updated_at = ?, last_error_type = '', last_error_message = ''
+                SET status = ?, updated_at = ?, last_error_message = ''
                 WHERE run_id = ? AND status = ?
                 """,
                 (
