@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections import deque
 from typing import Any, Callable, Final
 
 import websocket
@@ -21,7 +20,6 @@ class CdpConnection:
     """페이지 Target 하나에 연결하는 동기식 CDP 클라이언트.
 
     1단계는 단일 작업 스레드에서 순차 실행하므로 명령 호출을 직렬화한다.
-    응답을 기다리는 동안 수신한 이벤트는 작은 큐에 보관한다.
     """
 
     def __init__(
@@ -37,7 +35,6 @@ class CdpConnection:
         self._ws: websocket.WebSocket | None = None
         self._next_id = 0
         self._lock = threading.RLock()
-        self._events: deque[dict[str, Any]] = deque(maxlen=1000)
 
     @property
     def connected(self) -> bool:
@@ -142,8 +139,6 @@ class CdpConnection:
                     continue
 
                 if message.get("id") != request_id:
-                    if "method" in message:
-                        self._events.append(message)
                     continue
 
                 if "error" in message:
@@ -186,23 +181,6 @@ class CdpConnection:
         if "value" in remote_object:
             return remote_object["value"]
         return None
-
-    def pop_events(self, method: str | None = None) -> list[dict[str, Any]]:
-        with self._lock:
-            if method is None:
-                items = list(self._events)
-                self._events.clear()
-                return items
-            matched: list[dict[str, Any]] = []
-            kept: deque[dict[str, Any]] = deque(maxlen=self._events.maxlen)
-            while self._events:
-                item = self._events.popleft()
-                if item.get("method") == method:
-                    matched.append(item)
-                else:
-                    kept.append(item)
-            self._events = kept
-            return matched
 
     def __enter__(self) -> "CdpConnection":
         self.connect()

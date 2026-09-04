@@ -313,11 +313,9 @@ class GoogleSearchPage:
             self._checkpoint_callback()
 
     def initialize(self) -> None:
-        for method in ("Page.enable", "Runtime.enable", "DOM.enable", "Network.enable"):
+        for method in ("Page.enable", "Runtime.enable"):
             self._check_control()
             self.cdp.call(method)
-        self._check_control()
-        self.cdp.call("Page.setLifecycleEventsEnabled", {"enabled": True})
         self._check_control()
         self.cdp.call(
             "Emulation.setDeviceMetricsOverride",

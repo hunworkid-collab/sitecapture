@@ -6,53 +6,18 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Callable
 
 from site_capture.errors import Stage1Error
 from site_capture.execution import BatchControl, RunnerCallbacks
-from site_capture.keyword_io import read_keyword_text_file
-from site_capture.models import RunConfig, RunSummary
+from site_capture.keyword_io import normalize_keywords, read_keyword_text_file
+from site_capture.models import RunConfig
 from site_capture.paths import (
     application_data_directory,
     display_path,
     downloads_directory,
-    normalize_keyword,
 )
 from site_capture.query import normalize_domains
 from site_capture.stage2_runner import Stage2Runner
-
-
-class Stage1Runner:
-    def __init__(
-        self,
-        config: RunConfig,
-        *,
-        log: Callable[[str], None] = print,
-    ) -> None:
-        self.config = config
-        self.log = log
-
-    def run(self) -> RunSummary:
-        control = BatchControl()
-        callbacks = RunnerCallbacks(
-            log=self.log,
-            user_action_required=lambda _state, label: self._confirm_user_action(control, label),
-        )
-        self.log(f"프로필: {display_path(self.config.profile_dir)}")
-        self.log(f"출력 루트: {display_path(self.config.output_root)}")
-        summary = Stage2Runner(self.config, control, callbacks).run()
-        return RunSummary(
-            total=summary.total,
-            succeeded=summary.succeeded,
-            failed=summary.failed,
-            results=summary.results,
-            errors=summary.errors,
-        )
-
-    def _confirm_user_action(self, control: BatchControl, label: str) -> None:
-        self.log(f"사용자 조치 필요: {label}")
-        input("Chrome 화면에서 직접 처리한 뒤 Enter를 누르세요: ")
-        control.confirm_user_action()
 
 
 def _collect_keywords(values: list[str] | None, file_path: Path | None) -> tuple[str, ...]:
@@ -60,17 +25,10 @@ def _collect_keywords(values: list[str] | None, file_path: Path | None) -> tuple
     if file_path is not None:
         items.extend(read_keyword_text_file(file_path))
 
-    result: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        normalized = normalize_keyword(item)
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        result.append(normalized)
+    result = normalize_keywords(items)
     if not result:
         raise ValueError("--keyword 또는 --keyword-file로 키워드를 하나 이상 입력하세요.")
-    return tuple(result)
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -157,7 +115,20 @@ def main(argv: list[str] | None = None) -> int:
             write_metadata=not args.no_metadata,
             headless=args.headless,
         )
-        summary = Stage1Runner(config).run()
+        control = BatchControl()
+
+        def confirm_user_action(_state: str, label: str) -> None:
+            print(f"사용자 조치 필요: {label}")
+            input("Chrome 화면에서 직접 처리한 뒤 Enter를 누르세요: ")
+            control.confirm_user_action()
+
+        callbacks = RunnerCallbacks(
+            log=print,
+            user_action_required=confirm_user_action,
+        )
+        print(f"프로필: {display_path(config.profile_dir)}")
+        print(f"출력 루트: {display_path(config.output_root)}")
+        summary = Stage2Runner(config, control, callbacks).run()
     except (ValueError, OSError, Stage1Error) as exc:
         print(f"실행 실패: {exc}", file=sys.stderr)
         return 1

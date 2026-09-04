@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal
@@ -72,12 +72,3 @@ class CaptureResult:
     png_height: int
     sha256: str
     metadata_path: Path | None = None
-
-
-@dataclass(slots=True)
-class RunSummary:
-    total: int
-    succeeded: int = 0
-    failed: int = 0
-    results: list[CaptureResult] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)

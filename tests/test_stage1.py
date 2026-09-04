@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from site_capture import cli as cli_main
 from site_capture.capture import PNG_SIGNATURE, validate_png
-from site_capture.models import CaptureRect, RunSummary
+from site_capture.models import CaptureRect
 from site_capture.paths import (
     build_output_path,
     display_path,
@@ -18,7 +18,6 @@ from site_capture.paths import (
     safe_component,
 )
 from site_capture.query import build_query, normalize_domains
-from site_capture.cli import Stage1Runner
 from site_capture.execution import Stage2Summary
 
 
@@ -150,8 +149,10 @@ class CliTests(unittest.TestCase):
 
     def test_main_deduplicates_repeated_domains(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            with patch("site_capture.cli.Stage1Runner") as runner:
-                runner.return_value.run.return_value = RunSummary(total=1, succeeded=1)
+            with patch("site_capture.cli.Stage2Runner") as runner:
+                runner.return_value.run.return_value = Stage2Summary(
+                    total=1, completed=1, succeeded=1
+                )
                 exit_code = cli_main.main(
                     [
                         "--keyword",
@@ -173,8 +174,10 @@ class CliTests(unittest.TestCase):
 
     def test_main_accepts_custom_domain(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            with patch("site_capture.cli.Stage1Runner") as runner:
-                runner.return_value.run.return_value = RunSummary(total=1, succeeded=1)
+            with patch("site_capture.cli.Stage2Runner") as runner:
+                runner.return_value.run.return_value = Stage2Summary(
+                    total=1, completed=1, succeeded=1
+                )
                 exit_code = cli_main.main(
                     [
                         "--keyword",
@@ -191,27 +194,6 @@ class CliTests(unittest.TestCase):
         config = runner.call_args.args[0]
         self.assertEqual(exit_code, 0)
         self.assertEqual(config.domains, ("example.com",))
-
-
-class Stage1RunnerTests(unittest.TestCase):
-    def test_runner_adapts_stage2_summary_for_cli(self) -> None:
-        config = cli_main.RunConfig(
-            keywords=("keyword",),
-            domains=("example.com",),
-            output_root=Path(tempfile.gettempdir()),
-            profile_dir=Path(tempfile.gettempdir()) / "site-capture-profile",
-        )
-        with patch("site_capture.cli.Stage2Runner") as stage2_runner:
-            stage2_runner.return_value.run.return_value = Stage2Summary(
-                total=1,
-                completed=1,
-                succeeded=1,
-            )
-            summary = Stage1Runner(config, log=lambda _message: None).run()
-
-        self.assertEqual(summary, RunSummary(total=1, succeeded=1))
-        self.assertEqual(stage2_runner.call_args.args[0], config)
-
 
 if __name__ == "__main__":
     unittest.main()
