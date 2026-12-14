@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from site_capture.errors import Stage1Error
+from PySide6.QtCore import QLockFile
+
+from site_capture.cli import main
+from site_capture.errors import CaptureError
 from site_capture.execution import BatchControl, RunnerCallbacks
 from site_capture.manifest import ResultManifest
 from site_capture.models import CaptureRect, CaptureResult, PageState, RunConfig
-from site_capture.stage2_runner import Stage2Runner
+from site_capture.runner import BatchRunner
 
 
 class ResultManifestTests(unittest.TestCase):
@@ -72,6 +78,51 @@ class ResultManifestTests(unittest.TestCase):
             self.assertEqual(rows[0]["capture_selector"], "#search")
             self.assertEqual(rows[0]["png_width"], "802")
 
+    def test_csv_recovery_isolates_bad_files_and_dates_and_reports_all_outcomes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def pending(day: str, filename: str, data: str) -> Path:
+                target = root / day / ".csv-pending" / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(data, encoding="utf-8")
+                return target
+
+            row = dict.fromkeys(ResultManifest.FIELDNAMES, "") | {"sequence": 1, "keyword": "one"}
+            damaged = pending("2026-07-15", "01-broken.json", "{")
+            valid = pending("2026-07-15", "02-valid.json", json.dumps(row))
+            duplicate = pending("2026-07-15", "03-duplicate.json", json.dumps(row))
+            bad_value = pending("2026-07-15", "04-wrong-value.json", json.dumps(row | {"sequence": {}}))
+            bad_day = pending("2026-07-16", "01-valid.json", json.dumps(row))
+            bad_csv = bad_day.parent.parent / "results.csv"
+            bad_csv.write_text("invalid header\n", encoding="utf-8")
+            locked_day = pending("2026-07-17", "01-valid.json", json.dumps(row))
+            other_day = pending("2026-07-18", "01-valid.json", json.dumps(row))
+            lock = QLockFile(str(locked_day.parent.parent / "results.csv.lock"))
+            self.assertTrue(lock.tryLock(0))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            try:
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_status = main(["--retry-csv", "--output-dir", directory])
+            finally:
+                lock.unlock()
+            self.assertEqual(exit_status, 2)
+            self.assertIn("복구 2건, 중복 1건, 실패 4건", stdout.getvalue())
+            for source in (damaged, bad_value, bad_day, locked_day):
+                self.assertTrue(source.is_file())
+                self.assertIn(str(source), stderr.getvalue())
+            self.assertFalse(valid.exists())
+            self.assertFalse(duplicate.exists())
+            self.assertFalse(other_day.exists())
+            self.assertEqual(damaged.read_text(encoding="utf-8"), "{")
+            self.assertEqual(bad_csv.read_text(encoding="utf-8"), "invalid header\n")
+            for recorded in (valid, other_day):
+                with (recorded.parent.parent / "results.csv").open(encoding="utf-8-sig", newline="") as file:
+                    self.assertEqual([item["keyword"] for item in csv.DictReader(file)], ["one"])
+
+            subsequent = ResultManifest(root).retry_pending()
+            self.assertEqual((subsequent.recovered, subsequent.duplicates, subsequent.failed), (1, 0, 3))
+
     def _config(self, directory: str) -> RunConfig:
         root = Path(directory)
         return RunConfig(
@@ -96,11 +147,11 @@ class ResultManifestTests(unittest.TestCase):
             session, cdp, page, chrome = self._browser_patches()
             config = self._config(directory)
             result = self._result()
-            runner = Stage2Runner(config, BatchControl(), RunnerCallbacks())
-            with patch("site_capture.stage2_runner.locate_chrome", return_value=Path("chrome.exe")), patch(
-                "site_capture.stage2_runner.ChromeSession", chrome
-            ), patch("site_capture.stage2_runner.CdpConnection", return_value=cdp), patch(
-                "site_capture.stage2_runner.GoogleSearchPage", return_value=page
+            runner = BatchRunner(config, BatchControl(), RunnerCallbacks())
+            with patch("site_capture.runner.locate_chrome", return_value=Path("chrome.exe")), patch(
+                "site_capture.runner.ChromeSession", chrome
+            ), patch("site_capture.runner.CdpConnection", return_value=cdp), patch(
+                "site_capture.runner.GoogleSearchPage", return_value=page
             ), patch.object(runner, "_execute_one_with_retry", return_value=result):
                 summary = runner.run()
 
@@ -113,15 +164,15 @@ class ResultManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             session, cdp, page, chrome = self._browser_patches()
             config = self._config(directory)
-            runner = Stage2Runner(config, BatchControl(), RunnerCallbacks())
-            with patch("site_capture.stage2_runner.locate_chrome", return_value=Path("chrome.exe")), patch(
-                "site_capture.stage2_runner.ChromeSession", chrome
-            ), patch("site_capture.stage2_runner.CdpConnection", return_value=cdp), patch(
-                "site_capture.stage2_runner.GoogleSearchPage", return_value=page
+            runner = BatchRunner(config, BatchControl(), RunnerCallbacks())
+            with patch("site_capture.runner.locate_chrome", return_value=Path("chrome.exe")), patch(
+                "site_capture.runner.ChromeSession", chrome
+            ), patch("site_capture.runner.CdpConnection", return_value=cdp), patch(
+                "site_capture.runner.GoogleSearchPage", return_value=page
             ), patch.object(
                 runner,
                 "_execute_one_with_retry",
-                side_effect=Stage1Error("capture failed"),
+                side_effect=CaptureError("capture failed"),
             ):
                 summary = runner.run()
 

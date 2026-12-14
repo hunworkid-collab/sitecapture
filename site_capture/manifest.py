@@ -1,11 +1,31 @@
 from __future__ import annotations
 
 import csv
-import threading
+import json
+import uuid
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtCore import QLockFile
+
+from .capture import atomic_write_json
 from .models import CaptureResult, PageState
+
+
+@dataclass(slots=True)
+class CsvRecovery:
+    recovered: int = 0
+    duplicates: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def failed(self) -> int:
+        return len(self.errors)
+
+    @property
+    def summary(self) -> str:
+        return f"CSV 복구: 복구 {self.recovered}건, 중복 {self.duplicates}건, 실패 {self.failed}건"
 
 
 class ResultManifest:
@@ -29,7 +49,6 @@ class ResultManifest:
 
     def __init__(self, output_root: Path) -> None:
         self.output_root = Path(output_root)
-        self._lock = threading.Lock()
 
     def append_success(
         self,
@@ -96,20 +115,97 @@ class ResultManifest:
 
     def _append(self, recorded_at: datetime, row: dict[str, str | int]) -> Path:
         csv_path = self.output_root / recorded_at.strftime("%Y-%m-%d") / "results.csv"
-        with self._lock:
-            csv_path.parent.mkdir(parents=True, exist_ok=True)
-            is_new_file = not csv_path.exists() or csv_path.stat().st_size == 0
-            encoding = "utf-8-sig" if is_new_file else "utf-8"
-            with csv_path.open("a", encoding=encoding, newline="") as file:
-                writer = csv.DictWriter(
-                    file,
-                    fieldnames=self.FIELDNAMES,
-                    extrasaction="ignore",
-                )
-                if is_new_file:
-                    writer.writeheader()
-                writer.writerow(row)
+        try:
+            self._write_row(csv_path, row)
+        except OSError as exc:
+            pending = csv_path.parent / ".csv-pending" / f"{recorded_at:%H%M%S%f}-{uuid.uuid4().hex}.json"
+            try:
+                atomic_write_json(pending, row)
+            except OSError as backup_error:
+                raise OSError(f"{exc} · 복구 파일 저장도 실패했습니다: {backup_error}") from exc
+            raise OSError(f"{exc} · 복구 파일: {pending}") from exc
         return csv_path
+
+    def _write_row(self, path: Path, row: dict[str, str | int]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(path) + ".lock")
+        if not lock.tryLock(100):
+            raise OSError(f"CSV 기록 잠금 실패: {path}")
+        try:
+            self._append_row(path, row)
+        finally:
+            lock.unlock()
+
+    def _append_row(self, path: Path, row: dict[str, str | int]) -> None:
+        new = not path.exists() or path.stat().st_size == 0
+        with path.open("a", encoding="utf-8-sig" if new else "utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=self.FIELDNAMES)
+            if new:
+                writer.writeheader()
+            writer.writerow(row)
+
+    def retry_pending(self) -> CsvRecovery:
+        report = CsvRecovery()
+        for directory in sorted(self.output_root.glob("????-??-??/.csv-pending")):
+            try:
+                pending = sorted(source for source in directory.iterdir() if source.suffix == ".json")
+            except OSError as exc:
+                report.errors.append(f"{directory}: {exc}")
+                continue
+            if not pending:
+                continue
+
+            path = directory.parent / "results.csv"
+            lock = QLockFile(str(path) + ".lock")
+            if not lock.tryLock(100):
+                report.errors.extend(f"{source}: CSV 기록 잠금 실패 ({path})" for source in pending)
+                continue
+            try:
+                try:
+                    existing = self._read_existing_rows(path)
+                except (OSError, ValueError, csv.Error) as exc:
+                    report.errors.extend(f"{source}: 기존 CSV 읽기 실패 ({path}): {exc}" for source in pending)
+                    continue
+
+                for source in pending:
+                    try:
+                        row = json.loads(source.read_text(encoding="utf-8"))
+                        if (
+                            not isinstance(row, dict) or set(row) != set(self.FIELDNAMES)
+                            or any(type(value) not in (str, int) for value in row.values())
+                        ):
+                            raise ValueError("잘못된 CSV 복구 파일 형식")
+                        key = tuple(str(row[field]) for field in self.FIELDNAMES)
+                        duplicate = key in existing
+                        if not duplicate:
+                            self._append_row(path, row)
+                            existing.add(key)
+                        source.unlink()
+                    except (OSError, ValueError, csv.Error, RecursionError) as exc:
+                        report.errors.append(f"{source}: {exc}")
+                    else:
+                        if duplicate:
+                            report.duplicates += 1
+                        else:
+                            report.recovered += 1
+            finally:
+                lock.unlock()
+        return report
+
+    def _read_existing_rows(self, path: Path) -> set[tuple[str, ...]]:
+        # 기록 직후 종료되어 복구 파일만 남은 경우 중복을 방지한다.
+        try:
+            file = path.open(encoding="utf-8-sig", newline="")
+        except FileNotFoundError:
+            return set()
+        with file:
+            reader = csv.reader(file, strict=True)
+            if tuple(next(reader, self.FIELDNAMES)) != self.FIELDNAMES:
+                raise ValueError("CSV 열 구성이 다릅니다.")
+            rows = {tuple(row) for row in reader}
+            if any(len(row) != len(self.FIELDNAMES) for row in rows):
+                raise ValueError("CSV 행의 열 개수가 맞지 않습니다.")
+            return rows
 
     @staticmethod
     def _parse_datetime(value: str) -> datetime:

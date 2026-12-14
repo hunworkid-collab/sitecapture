@@ -22,7 +22,7 @@ def normalize_keywords(values: Iterable[str]) -> tuple[str, ...]:
     seen: set[str] = set()
     for value in values:
         keyword = normalize_keyword(value)
-        if keyword and keyword not in seen:
+        if keyword.replace('"', "").strip() and keyword not in seen:
             seen.add(keyword)
             result.append(keyword)
     return tuple(result)

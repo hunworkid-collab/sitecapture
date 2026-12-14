@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -38,6 +39,17 @@ _STATE_TEXT = {
     BatchState.STOPPED.value: "중단됨",
     BatchState.COMPLETED.value: "완료",
     BatchState.FAILED.value: "실패",
+}
+_STATE_STATUS = {
+    BatchState.IDLE.value: "idle",
+    BatchState.PREPARING.value: "running",
+    BatchState.RUNNING.value: "running",
+    BatchState.PAUSED.value: "warning",
+    BatchState.USER_ACTION_REQUIRED.value: "warning",
+    BatchState.STOPPING.value: "warning",
+    BatchState.STOPPED.value: "danger",
+    BatchState.COMPLETED.value: "success",
+    BatchState.FAILED.value: "danger",
 }
 _FINAL_STATES = {
     BatchState.STOPPING.value,
@@ -168,8 +180,13 @@ class ExecutionView(QWidget):
     def set_run_state(self, state: str, message: str, *, active: bool) -> None:
         self._last_state = state
         self.state_label.setText(_STATE_TEXT.get(state, state))
+        self.state_label.setProperty("status", _STATE_STATUS.get(state, "idle"))
+        self.state_label.style().unpolish(self.state_label)
+        self.state_label.style().polish(self.state_label)
         self.detail_label.setText(message)
-        self.pause_button.setEnabled(active and state == BatchState.RUNNING.value)
+        self.pause_button.setEnabled(
+            active and state in (BatchState.RUNNING.value, BatchState.USER_ACTION_REQUIRED.value)
+        )
         self.resume_button.setEnabled(active and state == BatchState.PAUSED.value)
         self.stop_button.setEnabled(active and state not in _FINAL_STATES)
         self.user_action_button.setEnabled(
@@ -238,6 +255,7 @@ class ExecutionView(QWidget):
             f"키워드 {keyword_count}개 × 도메인 {domain_count}개 = "
             f"총 {keyword_count * domain_count}건 캡처 예정"
         )
+        self.domain_empty_label.setVisible(domain_count == 0)
 
     @Slot()
     def _normalize_keyword_text(self) -> None:
@@ -252,7 +270,7 @@ class ExecutionView(QWidget):
         )
         self.keyword_edit = QPlainTextEdit()
         self.keyword_edit.setPlaceholderText("예시\n키워드 1\n키워드 2")
-        self.keyword_edit.setFixedHeight(150)
+        self.keyword_edit.setFixedHeight(130)
         layout.addWidget(self.keyword_edit)
         row = QHBoxLayout()
         self.load_txt_button = QPushButton("TXT 불러오기")
@@ -285,9 +303,15 @@ class ExecutionView(QWidget):
         self.domain_list = QListWidget()
         self.domain_list.setFixedHeight(96)
         layout.addWidget(self.domain_list)
+        domain_footer = QHBoxLayout()
+        self.domain_empty_label = QLabel("추가된 도메인이 없습니다.")
+        self.domain_empty_label.setObjectName("emptyHint")
         self.remove_domain_button = QPushButton("선택 도메인 삭제")
         self.remove_domain_button.setEnabled(False)
-        layout.addWidget(self.remove_domain_button)
+        domain_footer.addWidget(self.domain_empty_label)
+        domain_footer.addStretch(1)
+        domain_footer.addWidget(self.remove_domain_button)
+        layout.addLayout(domain_footer)
         root.addWidget(card, 1)
 
     def _build_control_card(self) -> QFrame:
@@ -307,6 +331,7 @@ class ExecutionView(QWidget):
         self.stop_button = QPushButton("중단")
         self.stop_button.setObjectName("dangerButton")
         self.user_action_button = QPushButton("Chrome 확인 완료")
+        self.user_action_button.setObjectName("warningButton")
         for button in (
             self.pause_button,
             self.resume_button,
@@ -329,11 +354,12 @@ class ExecutionView(QWidget):
         status_card = QFrame()
         status_card.setObjectName("statusCard")
         status_layout = QVBoxLayout(status_card)
-        status_layout.setContentsMargins(16, 14, 16, 14)
+        status_layout.setContentsMargins(14, 12, 14, 12)
         status = QHBoxLayout()
         self.state_label = QLabel()
         self.state_label.setObjectName("stateBadge")
-        self.state_label.setMinimumHeight(28)
+        self.state_label.setProperty("status", "idle")
+        self.state_label.setMinimumHeight(24)
         self.state_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.detail_label = QLabel()
         self.detail_label.setObjectName("helpText")
@@ -343,40 +369,48 @@ class ExecutionView(QWidget):
         self.count_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
+        self.progress_percent_label = QLabel("0%")
+        self.progress_percent_label.setObjectName("progressPercent")
+        self.progress_percent_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
         status.addWidget(self.state_label)
         status.addStretch(1)
         status.addWidget(self.count_label)
+        status.addWidget(self.progress_percent_label)
         status_layout.addLayout(status)
         status_layout.addWidget(self.detail_label)
         status_layout.addWidget(self.progress_bar)
-        status_layout.setSpacing(8)
+        status_layout.setSpacing(6)
         column = QVBoxLayout()
-        column.setSpacing(12)
+        column.setSpacing(10)
         column.addWidget(buttons)
         column.addWidget(status_card)
         layout.addLayout(column)
         self.completion_card = QFrame()
         self.completion_card.setObjectName("completionCard")
-        completion_layout = QVBoxLayout(self.completion_card)
-        completion_layout.setContentsMargins(16, 14, 16, 14)
-        completion_top = QHBoxLayout()
+        completion_layout = QHBoxLayout(self.completion_card)
+        completion_layout.setContentsMargins(14, 10, 14, 10)
+        completion_layout.setSpacing(12)
+        completion_text_col = QVBoxLayout()
+        completion_text_col.setSpacing(2)
         self.completion_title_label = QLabel("작업 완료")
         self.completion_title_label.setObjectName("summaryTitle")
         self.completion_detail_label = QLabel()
         self.completion_detail_label.setObjectName("helpText")
         self.completion_detail_label.setWordWrap(True)
+        completion_text_col.addWidget(self.completion_title_label)
+        completion_text_col.addWidget(self.completion_detail_label)
         self.completion_resume_remaining_button = QPushButton()
         self.completion_resume_remaining_button.setVisible(False)
         self.completion_open_output_button = QPushButton("결과 폴더 열기")
-        completion_top.addWidget(self.completion_title_label)
-        completion_top.addStretch(1)
-        completion_top.addWidget(self.completion_resume_remaining_button)
-        completion_top.addWidget(self.completion_open_output_button)
-        completion_layout.addLayout(completion_top)
-        completion_layout.addWidget(self.completion_detail_label)
+        completion_layout.addLayout(completion_text_col, 1)
+        completion_layout.addWidget(self.completion_resume_remaining_button)
+        completion_layout.addWidget(self.completion_open_output_button)
         self.completion_card.setVisible(False)
         layout.addWidget(self.completion_card)
         return group
@@ -405,6 +439,7 @@ class ExecutionView(QWidget):
         self.recent_results_table.setRowCount(0)
         self.completion_card.setVisible(False)
         self.progress_bar.setValue(0)
+        self.progress_percent_label.setText("0%")
         self.count_label.setText(f"완료 0 / {total} · 성공 0 · 실패 0")
 
     def set_progress(
@@ -414,7 +449,9 @@ class ExecutionView(QWidget):
         succeeded: int,
         failed: int,
     ) -> None:
-        self.progress_bar.setValue(int(completed / total * 100) if total else 0)
+        percent = int(completed / total * 100) if total else 0
+        self.progress_bar.setValue(percent)
+        self.progress_percent_label.setText(f"{percent}%")
         self.count_label.setText(
             f"완료 {completed} / {total} · 성공 {succeeded} · 실패 {failed}"
         )
@@ -426,13 +463,25 @@ class ExecutionView(QWidget):
         self._recent_result_rows.append(
             (update.index, update.keyword, update.domain, update.status)
         )
-        rows = self._recent_result_rows[-5:]
+        self._recent_result_rows = self._recent_result_rows[-5:]
+        rows = self._recent_result_rows
         self.recent_results_table.setRowCount(len(rows))
         for row_index, (_, keyword, domain, status) in enumerate(reversed(rows)):
             for column, value in enumerate((keyword, domain, self._job_text(status))):
                 item = QTableWidgetItem(value)
                 if column == 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    bold_font = QFont(item.font())
+                    bold_font.setBold(True)
+                    item.setFont(bold_font)
+                    if status is JobStatus.SUCCESS:
+                        item.setForeground(QColor("#15803D"))
+                    elif status is JobStatus.FAILED:
+                        item.setForeground(QColor("#DC2626"))
+                    elif status is JobStatus.RUNNING:
+                        item.setForeground(QColor("#1D4ED8"))
+                    else:
+                        item.setForeground(QColor("#64748B"))
                 self.recent_results_table.setItem(row_index, column, item)
 
     @staticmethod

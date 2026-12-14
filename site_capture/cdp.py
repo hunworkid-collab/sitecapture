@@ -19,7 +19,7 @@ _CHECKPOINT_INTERVAL_SECONDS: Final = 0.2
 class CdpConnection:
     """페이지 Target 하나에 연결하는 동기식 CDP 클라이언트.
 
-    1단계는 단일 작업 스레드에서 순차 실행하므로 명령 호출을 직렬화한다.
+    단일 작업 스레드에서 순차 실행하므로 명령 호출을 직렬화한다.
     """
 
     def __init__(
@@ -28,10 +28,12 @@ class CdpConnection:
         *,
         default_timeout: float = 15.0,
         checkpoint: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.websocket_url = websocket_url
         self.default_timeout = default_timeout
         self._checkpoint_callback = checkpoint
+        self._clock = clock
         self._ws: websocket.WebSocket | None = None
         self._next_id = 0
         self._lock = threading.RLock()
@@ -78,7 +80,7 @@ class CdpConnection:
         assert self._ws is not None
 
         timeout = self.default_timeout if timeout is None else timeout
-        deadline = time.monotonic() + timeout
+        deadline = self._clock() + timeout
 
         with self._lock:
             self._next_id += 1
@@ -100,7 +102,7 @@ class CdpConnection:
             while True:
                 if self._checkpoint_callback is not None:
                     self._checkpoint_callback()
-                remaining = deadline - time.monotonic()
+                remaining = deadline - self._clock()
                 if remaining <= 0:
                     raise CdpTimeoutError(
                         f"CDP 응답 제한시간 초과: {method}", method=method

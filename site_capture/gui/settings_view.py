@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -53,6 +54,19 @@ class SettingsView(QWidget):
         output_layout_row.addWidget(self.browse_output_button)
         output_layout_row.addWidget(self.open_output_button)
         output_form.addRow("저장 폴더", output_row)
+        self.retry_csv_button = QPushButton("누락된 CSV 기록 복구")
+        self.retry_csv_button.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
+        csv_recovery_row = QWidget()
+        csv_recovery_layout = QHBoxLayout(csv_recovery_row)
+        csv_recovery_layout.setContentsMargins(0, 0, 0, 0)
+        csv_recovery_layout.setSpacing(10)
+        csv_recovery_hint = QLabel("Excel 등에서 파일이 열려 있어 누락된 기록을 다시 저장합니다.")
+        csv_recovery_hint.setObjectName("helpText")
+        csv_recovery_layout.addWidget(self.retry_csv_button)
+        csv_recovery_layout.addWidget(csv_recovery_hint, 1)
+        output_form.addRow("", csv_recovery_row)
         output_layout.addLayout(output_form)
         root.addWidget(output_card)
         self.advanced_settings = QGroupBox("고급 설정")
@@ -170,6 +184,7 @@ class SettingsView(QWidget):
             self.viewport_height_spin,
             self.output_edit,
             self.browse_output_button,
+            self.retry_csv_button,
             self.overwrite_check,
             self.metadata_check,
         ):

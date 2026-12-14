@@ -45,7 +45,7 @@ class JobUpdate:
 
 
 @dataclass(slots=True)
-class Stage2Summary:
+class BatchSummary:
     total: int
     completed: int = 0
     succeeded: int = 0
@@ -53,6 +53,7 @@ class Stage2Summary:
     cancelled: int = 0
     remaining: int = 0
     stopped: bool = False
+    csv_failures: int = 0
     results: list[CaptureResult] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -74,8 +75,10 @@ class BatchControl:
     def __init__(self) -> None:
         self._condition = threading.Condition(threading.RLock())
         self._paused = False
+        self._paused_seconds = 0.0
         self._stop_requested = False
-        self._user_action_event = threading.Event()
+        self._awaiting_user_action = False
+        self._user_action_confirmed = False
 
     @property
     def pause_requested(self) -> bool:
@@ -86,6 +89,11 @@ class BatchControl:
     def stop_requested(self) -> bool:
         with self._condition:
             return self._stop_requested
+
+    @property
+    def user_action_pending(self) -> bool:
+        with self._condition:
+            return self._awaiting_user_action and not self._user_action_confirmed
 
     def request_pause(self) -> None:
         with self._condition:
@@ -103,39 +111,58 @@ class BatchControl:
         with self._condition:
             self._stop_requested = True
             self._paused = False
+            self._awaiting_user_action = False
             self._condition.notify_all()
-        self._user_action_event.set()
 
-    def checkpoint(self) -> bool:
-        waited = False
+    def active_time(self) -> float:
         with self._condition:
-            while self._paused and not self._stop_requested:
-                waited = True
-                self._condition.wait(timeout=0.2)
-            if self._stop_requested:
-                raise RunCancelled("사용자가 작업 중단을 요청했습니다.")
-        return waited
+            return time.monotonic() - self._paused_seconds
 
-    def interruptible_sleep(self, seconds: float) -> None:
-        if seconds <= 0:
-            self.checkpoint()
-            return
-        deadline = time.monotonic() + seconds
-        while True:
-            self.checkpoint()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            time.sleep(min(0.2, remaining))
+    def checkpoint(self, on_pause: Callable[[], None] | None = None) -> bool:
+        with self._condition:
+            self._check_stop()
+            if not self._paused:
+                return False
+            started = time.monotonic()
+
+        # 상태 통지와 SQLite 기록 동안에도 UI의 재개·중단 요청을 받는다.
+        try:
+            if on_pause is not None:
+                on_pause()
+            with self._condition:
+                self._condition.wait_for(lambda: not self._paused or self._stop_requested)
+                self._check_stop()
+        finally:
+            with self._condition:
+                self._paused_seconds += time.monotonic() - started
+        return True
 
     def prepare_user_action(self) -> None:
-        self._user_action_event.clear()
-        self.checkpoint()
+        with self._condition:
+            self._check_stop()
+            self._awaiting_user_action = True
+            self._user_action_confirmed = False
 
-    def confirm_user_action(self) -> None:
-        self._user_action_event.set()
+    def confirm_user_action(self) -> bool:
+        with self._condition:
+            if not self._awaiting_user_action or self._user_action_confirmed:
+                return False
+            self._user_action_confirmed = True
+            self._condition.notify_all()
+            return True
 
-    def wait_for_user_action(self) -> None:
-        while not self._user_action_event.wait(timeout=0.2):
-            self.checkpoint()
-        self.checkpoint()
+    def wait_for_user_action(self, checkpoint: Callable[[], None]) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(
+                    lambda: self._paused or self._stop_requested or self._user_action_confirmed
+                )
+                self._check_stop()
+                if not self._paused:
+                    self._awaiting_user_action = False
+                    return
+            checkpoint()
+
+    def _check_stop(self) -> None:
+        if self._stop_requested:
+            raise RunCancelled("사용자가 작업 중단을 요청했습니다.")

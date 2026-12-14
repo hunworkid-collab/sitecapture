@@ -4,9 +4,8 @@ import sqlite3
 import sys
 import traceback
 from datetime import datetime
-from pathlib import Path
+from importlib.resources import files
 from types import TracebackType
-from typing import Final
 
 from PySide6.QtCore import QCoreApplication, QLockFile
 from PySide6.QtGui import QFont, QFontDatabase
@@ -17,8 +16,8 @@ from site_capture.paths import application_data_directory
 from site_capture.persistence import JobRepository
 
 
-_A2Z_REGULAR_FONT_PATH: Final = (
-    Path(__file__).resolve().parent
+_A2Z_REGULAR_FONT_PATH = (
+    files("site_capture")
     / "resources"
     / "fonts"
     / "a2z"
@@ -90,9 +89,18 @@ def main() -> int:
     QCoreApplication.setOrganizationName("SiteCapture")
     QCoreApplication.setApplicationName("SiteCapture")
     app = QApplication(sys.argv)
-    app.setFont(QFont(load_a2z_font()))
-    app.setStyle("Fusion")
+    if "--check-install" in sys.argv:
+        try:
+            return 0 if load_a2z_font() == "A2Z" else 1
+        except A2zFontLoadError:
+            return 1
     install_exception_handler()
+    try:
+        app.setFont(QFont(load_a2z_font()))
+    except A2zFontLoadError:
+        # 배포 파일이 손상된 경우에도 Qt 기본 글꼴로 실행한다.
+        pass
+    app.setStyle("Fusion")
     data_directory = application_data_directory()
     data_directory.mkdir(parents=True, exist_ok=True)
     instance_lock = QLockFile(str(data_directory / "site-capture.lock"))

@@ -8,6 +8,8 @@ from typing import Any, Callable
 
 from .cdp import CdpConnection
 from .errors import (
+    BrowserDisconnectedError,
+    CaptureError,
     CaptureAreaNotFoundError,
     CdpError,
     CdpTimeoutError,
@@ -15,6 +17,40 @@ from .errors import (
     UserActionRequiredError,
 )
 from .models import CaptureRect, PageState
+
+
+_RESULT_HOSTS = {"www.google.com", "google.com", "www.google.co.kr", "google.co.kr"}
+_TRACKING_PARAMS = {"ei", "ved", "sxsrf", "gclid", "dclid", "fbclid"}
+
+
+def search_url_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...], str]:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        if (
+            parsed.scheme != "https"
+            or host is None
+            or host not in _RESULT_HOSTS
+            or parsed.path != "/search"
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError(url)
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    except ValueError as exc:
+        raise CaptureError("Google 검색결과 URL 형식이 올바르지 않습니다.") from exc
+
+    # 알 수 없는 옵션과 같은 이름이 반복되는 옵션의 값 순서는 보존한다.
+    options = [
+        (key, " ".join(value.split()) if key == "q" else value)
+        for key, value in pairs
+        if key not in _TRACKING_PARAMS and not key.startswith("utm_")
+    ]
+    if [value for key, value in options if key == "start"] == ["0"]:
+        options.remove(("start", "0"))
+    options.sort(key=lambda item: item[0])
+    return host, parsed.path, tuple(options), parsed.fragment
 
 
 _STATE_SCRIPT = r"""
@@ -39,7 +75,7 @@ _STATE_SCRIPT = r"""
 
   const networkError =
     documentUrl.startsWith("chrome-error://") ||
-    /사이트에 연결할 수 없음|인터넷에 연결되어 있지 않음|this site can.?t be reached|no internet/i.test(bodyText);
+    Boolean(document.querySelector("body.neterror #main-frame-error"));
 
   const resultContainer =
     document.querySelector("#search") ||
@@ -49,7 +85,7 @@ _STATE_SCRIPT = r"""
 
   const resultHeadingCount = document.querySelectorAll("a h3").length;
   const hasSearchResults = Boolean(resultContainer) || resultHeadingCount > 0;
-  const noResults =
+  const noResults = resultHeadingCount === 0 &&
     /검색결과가 없습니다|일치하는 검색결과가 없습니다|did not match any documents|no results found/i.test(bodyText);
 
   let state = "loading";
@@ -60,9 +96,12 @@ _STATE_SCRIPT = r"""
   else if (hasSearchResults && (resultHeadingCount > 0 || path === "/search")) state = "search_results";
   else if (document.readyState === "complete" || document.readyState === "interactive") state = "unknown_layout";
 
+  const searchBox = Array.from(document.querySelectorAll('textarea[name="q"], input[name="q"]'))
+    .find(el => el.getClientRects().length && getComputedStyle(el).visibility === "visible");
   return {
     state,
     href,
+    query: searchBox?.value || "",
     title: document.title,
     readyState: document.readyState,
     resultHeadingCount,
@@ -241,7 +280,7 @@ _REGION_SCRIPT = r"""
     };
   }
 
-  return makeTopCapture(bottom);
+  return {...makeTopCapture(bottom), selector: "result-card-fallback"};
 })()
 """
 
@@ -299,6 +338,7 @@ class GoogleSearchPage:
         stabilization_interval_seconds: float,
         stabilization_required_count: int,
         checkpoint: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.cdp = cdp
         self.viewport_width = viewport_width
@@ -307,6 +347,7 @@ class GoogleSearchPage:
         self.stabilization_interval_seconds = stabilization_interval_seconds
         self.stabilization_required_count = stabilization_required_count
         self._checkpoint_callback = checkpoint
+        self._clock = clock
 
     def _check_control(self) -> None:
         if self._checkpoint_callback is not None:
@@ -340,14 +381,16 @@ class GoogleSearchPage:
         self.navigate("https://www.google.com/?hl=ko")
 
     def wait_document_ready(self) -> None:
-        deadline = time.monotonic() + self.timeout_seconds
+        deadline = self._clock() + self.timeout_seconds
         last_error: Exception | None = None
-        while time.monotonic() < deadline:
+        while self._clock() < deadline:
             self._check_control()
             try:
                 ready = self.cdp.evaluate("document.readyState")
                 if ready in {"interactive", "complete"}:
                     return
+            except BrowserDisconnectedError:
+                raise
             except CdpError as exc:
                 # 탐색 중 execution context가 교체되는 순간은 정상적으로 발생할 수 있다.
                 last_error = exc
@@ -422,8 +465,8 @@ class GoogleSearchPage:
         self.navigate(f"https://www.google.com/search?{params}")
 
     def _wait_for_url_change(self, initial_url: str, *, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = self._clock() + timeout
+        while self._clock() < deadline:
             self._check_control()
             try:
                 current = str(self.cdp.evaluate("location.href") or "")
@@ -450,13 +493,15 @@ class GoogleSearchPage:
         return False
 
     def wait_for_terminal_state(self) -> PageState:
-        deadline = time.monotonic() + self.timeout_seconds
+        deadline = self._clock() + self.timeout_seconds
         last: dict[str, Any] = {}
-        while time.monotonic() < deadline:
+        while self._clock() < deadline:
             self._check_control()
             try:
                 last = self.inspect_state()
                 state = PageState(str(last.get("state")))
+            except BrowserDisconnectedError:
+                raise
             except (CdpError, ValueError):
                 time.sleep(0.2)
                 continue
@@ -477,8 +522,20 @@ class GoogleSearchPage:
             method="Runtime.evaluate",
         )
 
-    def current_url(self) -> str:
-        return str(self.cdp.evaluate("location.href") or "")
+    def verified_result(self, expected: str) -> tuple[PageState, str]:
+        snapshot = self.inspect_state()
+        url = str(snapshot.get("href", ""))
+        _, _, options, _ = search_url_identity(url)
+        queries = [value for key, value in options if key == "q"]
+        if (
+            queries != [expected]
+            or " ".join(str(snapshot.get("query", "")).split()) != expected
+        ):
+            raise CaptureError("Google 결과 URL 또는 검색창이 요청한 검색식과 일치하지 않습니다.")
+        state = snapshot.get("state")
+        if state not in (PageState.SEARCH_RESULTS.value, PageState.NO_RESULTS.value):
+            raise CaptureError("캡처 중 검색결과 페이지 상태가 변경되었습니다.")
+        return PageState(state), url
 
     def stable_main_rect(self) -> CaptureRect:
         self._check_control()
@@ -512,12 +569,12 @@ class GoogleSearchPage:
         )
         self._check_control()
 
-        deadline = time.monotonic() + self.timeout_seconds
+        deadline = self._clock() + self.timeout_seconds
         previous: CaptureRect | None = None
         stable_count = 0
         last_reason = ""
 
-        while time.monotonic() < deadline:
+        while self._clock() < deadline:
             self._check_control()
             raw = self.cdp.evaluate(_REGION_SCRIPT)
             if not isinstance(raw, dict) or not raw.get("ok"):

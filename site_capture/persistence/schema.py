@@ -15,8 +15,8 @@ JOBS_TABLE_SQL: Final = (
     "screenshot_path TEXT NOT NULL DEFAULT '', last_error_message TEXT NOT NULL DEFAULT '', "
     "FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE, UNIQUE (run_id, sequence)); "
 )
-SCHEMA_SQL: Final = (
-    "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); "
+SCHEMA_STATEMENTS: Final = (
+    "CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); ",
     "CREATE TABLE IF NOT EXISTS runs ("
     "id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', "
     "status TEXT NOT NULL CHECK (status IN ('created','preparing','running','paused','user_action_required','stopping','interrupted','stopped','completed','failed')), "
@@ -27,8 +27,9 @@ SCHEMA_SQL: Final = (
     "failed_jobs INTEGER NOT NULL DEFAULT 0 CHECK (failed_jobs >= 0), "
     "cancelled_jobs INTEGER NOT NULL DEFAULT 0 CHECK (cancelled_jobs >= 0), "
     "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, "
-    "last_message TEXT NOT NULL DEFAULT ''); "
-    + JOBS_TABLE_SQL
-    + "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at DESC); "
+    "last_message TEXT NOT NULL DEFAULT ''); ",
+    JOBS_TABLE_SQL,
+    "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at DESC); ",
     "CREATE INDEX IF NOT EXISTS idx_jobs_run_status_sequence ON jobs(run_id, status, sequence);"
 )
+SCHEMA_SQL: Final = "".join(SCHEMA_STATEMENTS)

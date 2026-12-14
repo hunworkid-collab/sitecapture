@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from site_capture.execution import BatchControl, Stage2Summary
+from site_capture.execution import BatchControl, BatchSummary
 from site_capture.gui.worker import BatchWorker
 from site_capture.models import RunConfig
 from site_capture.persistence import JobRepository
@@ -47,7 +47,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             repository = MagicMock()
             repository.create_run.return_value = "run-id"
             runner = MagicMock()
-            runner.run.return_value = Stage2Summary(total=1)
+            runner.run.return_value = BatchSummary(total=1)
 
             with patch(
                 "site_capture.gui.worker.application_data_directory",
@@ -56,7 +56,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 "site_capture.gui.worker.JobRepository",
                 return_value=repository,
             ), patch(
-                "site_capture.gui.worker.Stage2Runner",
+                "site_capture.gui.worker.BatchRunner",
                 return_value=runner,
             ):
                 BatchWorker(config, BatchControl()).run()

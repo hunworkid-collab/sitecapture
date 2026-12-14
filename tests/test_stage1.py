@@ -18,7 +18,7 @@ from site_capture.paths import (
     safe_component,
 )
 from site_capture.query import build_query, normalize_domains
-from site_capture.execution import Stage2Summary
+from site_capture.execution import BatchSummary
 
 
 class QueryTests(unittest.TestCase):
@@ -112,8 +112,8 @@ class PathTests(unittest.TestCase):
 
 
 class PngTests(unittest.TestCase):
-    def test_header_dimensions(self) -> None:
-        # validate_png는 IHDR 구조와 크기만 확인하므로 테스트용 최소 바이트를 구성한다.
+    def test_reject_header_only(self) -> None:
+        from site_capture.errors import CaptureError
         data = (
             PNG_SIGNATURE
             + struct.pack(">I", 13)
@@ -122,7 +122,8 @@ class PngTests(unittest.TestCase):
             + bytes([8, 6, 0, 0, 0])
             + b"\x00\x00\x00\x00"
         )
-        self.assertEqual(validate_png(data), (640, 480))
+        with self.assertRaises(CaptureError):
+            validate_png(data)
 
     def test_clip(self) -> None:
         clip = CaptureRect(10, 20, 300, 400, "#search").as_cdp_clip()
@@ -149,8 +150,8 @@ class CliTests(unittest.TestCase):
 
     def test_main_deduplicates_repeated_domains(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            with patch("site_capture.cli.Stage2Runner") as runner:
-                runner.return_value.run.return_value = Stage2Summary(
+            with patch("site_capture.cli.BatchRunner") as runner:
+                runner.return_value.run.return_value = BatchSummary(
                     total=1, completed=1, succeeded=1
                 )
                 exit_code = cli_main.main(
@@ -174,8 +175,8 @@ class CliTests(unittest.TestCase):
 
     def test_main_accepts_custom_domain(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            with patch("site_capture.cli.Stage2Runner") as runner:
-                runner.return_value.run.return_value = Stage2Summary(
+            with patch("site_capture.cli.BatchRunner") as runner:
+                runner.return_value.run.return_value = BatchSummary(
                     total=1, completed=1, succeeded=1
                 )
                 exit_code = cli_main.main(

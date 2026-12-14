@@ -20,14 +20,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..capture import recover_interrupted_captures
 from ..keyword_io import read_keyword_text_file
+from ..manifest import ResultManifest
 from ..models import RunConfig
 from ..paths import (
     application_data_directory,
     display_path,
 )
 from ..persistence import JobRepository
-from ..execution import BatchControl, BatchState, JobUpdate, Stage2Summary
+from ..query import normalize_domains
+from ..execution import BatchControl, BatchState, JobUpdate, BatchSummary
 from .execution_view import ExecutionView
 from .log_view import LogView
 from .results_view import ResultsView
@@ -58,6 +61,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         self._build_header(layout)
         self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.execution_view = ExecutionView()
         self.results_view = ResultsView()
         self.log_view = LogView()
@@ -84,10 +88,15 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(24, 18, 24, 14)
         layout.setSpacing(3)
         title_row = QHBoxLayout()
+        title_row.setSpacing(10)
         title = QLabel("Site Capture")
         title.setObjectName("pageTitle")
         title_row.addWidget(title)
         title_row.addStretch(1)
+        self.header_status_pill = QLabel("대기")
+        self.header_status_pill.setObjectName("headerStatusPill")
+        self.header_status_pill.setProperty("status", "idle")
+        title_row.addWidget(self.header_status_pill)
         self.help_button = QPushButton("도움말")
         title_row.addWidget(self.help_button)
         self.header_subtitle = QLabel(
@@ -132,9 +141,9 @@ class MainWindow(QMainWindow):
             "<b>캡처 시작</b>: 입력한 모든 키워드 × 도메인 조합을 실행합니다.<br><br>"
             "<b>현재 키워드 1건 테스트</b>: 커서가 있는 키워드와 첫 번째 도메인만 1회 실행합니다.<br><br>"
             "<b>실패 작업 다시 실행</b>: 이전 실행에서 실패한 항목만 다시 실행합니다.<br><br>"
-            "<b>일시정지</b>: 현재 작업이 끝난 뒤 다음 작업 시작을 멈춥니다.<br><br>"
+            "<b>일시정지</b>: 현재 작업을 일시정지하고 제한시간 계산을 멈춥니다.<br><br>"
             "<b>재개</b>: 일시정지된 작업을 다시 진행합니다.<br><br>"
-            "<b>중단</b>: 현재 검색 작업이 끝나는 대로 전체 작업을 종료합니다.<br><br>"
+            "<b>중단</b>: 작업을 중단하고 미완료 항목을 보존합니다.<br><br>"
             "<b>Chrome 확인 완료</b>: Chrome에서 직접 확인 또는 동의 처리가 필요할 때, 처리 후 이 버튼을 누릅니다."
         )
         self.help_actions_label.setObjectName("helpText")
@@ -161,6 +170,7 @@ class MainWindow(QMainWindow):
             self._show_domain_validation_error
         )
         self.settings_view.browse_output_requested.connect(self._browse_output_directory)
+        self.settings_view.retry_csv_button.clicked.connect(self._retry_csv)
         self.settings_view.open_output_requested.connect(self._open_output_directory)
         self.execution_view.completion_open_output_button.clicked.connect(
             self._open_output_directory
@@ -230,6 +240,23 @@ class MainWindow(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
+    @Slot()
+    def _retry_csv(self) -> None:
+        try:
+            recovery = ResultManifest(self.settings_view.output_directory()).retry_pending()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "CSV 복구 실패", str(exc))
+            return
+        self._append_log(recovery.summary)
+        for error in recovery.errors:
+            self._append_log(error)
+        if recovery.failed:
+            QMessageBox.warning(
+                self, "CSV 복구", f"{recovery.summary}\n\n실패한 항목은 보존했습니다. 로그를 확인하세요."
+            )
+        else:
+            QMessageBox.information(self, "CSV 복구", recovery.summary)
+
     def _build_config(self) -> RunConfig:
         keywords = self.execution_view.keywords()
         if not keywords:
@@ -253,6 +280,8 @@ class MainWindow(QMainWindow):
         try:
             if resume_config is not None:
                 config = resume_config
+                if not normalize_domains(config.domains):
+                    raise ValueError("저장된 작업에 검색 도메인이 없습니다.")
                 config.output_root.mkdir(parents=True, exist_ok=True)
                 config.profile_dir.mkdir(parents=True, exist_ok=True)
             else:
@@ -292,7 +321,6 @@ class MainWindow(QMainWindow):
         self._worker.state_changed.connect(self._on_state_changed)
         self._worker.job_changed.connect(self._on_job_changed)
         self._worker.progress_changed.connect(self._on_progress_changed)
-        self._worker.user_action_required.connect(self._on_user_action_required)
         self._worker.fatal_error.connect(self._on_fatal_error)
         self._worker.finished.connect(self._on_worker_finished)
         self._worker.finished.connect(self._thread.quit)
@@ -324,7 +352,6 @@ class MainWindow(QMainWindow):
             run_id = repository.latest_resumable_run_id()
             if run_id is None:
                 return
-            config = repository.load_config(run_id)
             total, completed, succeeded, failed = repository.run_counts(run_id)
             remaining = max(0, total - completed)
             if remaining == 0:
@@ -333,26 +360,61 @@ class MainWindow(QMainWindow):
             self._append_log(f"이전 작업 확인 실패: {exc}")
             return
 
-        answer = QMessageBox.question(
-            self,
-            "이전 작업 재개",
+        config = None
+        invalid_reason = ""
+        try:
+            saved_config = repository.load_config(run_id)
+            for message in recover_interrupted_captures(saved_config.output_root):
+                self._append_log(message)
+            if not normalize_domains(saved_config.domains):
+                raise ValueError("저장된 작업에 검색 도메인이 없습니다.")
+            config = saved_config
+        except ValueError as exc:
+            invalid_reason = str(exc)
+            self._append_log(f"이전 작업 재개 불가: {exc}")
+        except (KeyError, OSError, sqlite3.Error) as exc:
+            self._append_log(f"이전 작업 설정 확인 실패: {exc}")
+            return
+
+        details = (
             "완료되지 않은 이전 작업이 있습니다.\n\n"
             f"전체: {total}건\n"
             f"완료: {completed}건\n"
-            f"남은 작업: {remaining}건\n\n"
-            "이전 작업을 재개하시겠습니까?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
+            f"남은 작업: {remaining}건"
         )
-        if answer != QMessageBox.StandardButton.Yes:
-            repository.decline_resume(run_id)
+        if invalid_reason:
+            details += f"\n\n이전 작업을 재개할 수 없습니다.\n{invalid_reason}"
+        action = self._ask_resume_action(details, can_resume=config is not None)
+        if action == QMessageBox.ButtonRole.DestructiveRole:
+            try:
+                repository.decline_resume(run_id)
+            except (OSError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "이전 작업 취소 실패", str(exc))
+                return
             self._append_log("이전 작업의 남은 항목을 취소했습니다.")
+            return
+        if action != QMessageBox.ButtonRole.AcceptRole or config is None:
             return
 
         self._apply_saved_config(config)
         self._start(test_mode=False, resume_run_id=run_id, resume_config=config)
         self._restore_saved_job_rows(repository, run_id)
         self._on_progress_changed(completed, total, succeeded, failed)
+
+    def _ask_resume_action(self, details: str, *, can_resume: bool) -> QMessageBox.ButtonRole:
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Question if can_resume else QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("이전 작업")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(details)
+        resume = dialog.addButton("재개", QMessageBox.ButtonRole.AcceptRole) if can_resume else None
+        dialog.addButton("남은 작업 취소", QMessageBox.ButtonRole.DestructiveRole)
+        keep = dialog.addButton("보존하고 닫기", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(resume if resume is not None else keep)
+        dialog.setEscapeButton(keep)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        return dialog.buttonRole(clicked) if clicked is not None else QMessageBox.ButtonRole.InvalidRole
 
     def _apply_saved_config(self, config: RunConfig) -> None:
         self.execution_view.set_keywords(config.keywords)
@@ -374,7 +436,14 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def _on_state_changed(self, state: str, message: str) -> None:
+        if self._control is not None and self._control.stop_requested and state in (
+            BatchState.PREPARING.value, BatchState.RUNNING.value,
+            BatchState.PAUSED.value, BatchState.USER_ACTION_REQUIRED.value,
+        ):
+            return
         self._apply_state(state, message)
+        if state == BatchState.USER_ACTION_REQUIRED.value and self.execution_view.user_action_button.isEnabled():
+            self.workspace_tabs.setCurrentWidget(self.execution_view)
 
     @Slot(str)
     def _on_run_started(self, run_id: str) -> None:
@@ -389,10 +458,13 @@ class MainWindow(QMainWindow):
     @Slot(int, int, int, int)
     def _on_progress_changed(self, completed: int, total: int, succeeded: int, failed: int) -> None:
         self.execution_view.set_progress(completed, total, succeeded, failed)
-
-    @Slot(str, str)
-    def _on_user_action_required(self, _state: str, label: str) -> None:
-        QMessageBox.information(self, "Chrome에서 직접 처리 필요", f"{label}이 표시되었습니다.\n\nChrome에서 확인한 뒤 'Chrome 확인 완료'를 누르세요.")
+        if (
+            total > 0
+            and self._thread is not None
+            and self._thread.isRunning()
+            and self.execution_view.last_state == BatchState.RUNNING.value
+        ):
+            self.header_status_pill.setText(f"실행 중 · {completed}/{total}")
 
     @Slot(str)
     def _on_fatal_error(self, details: str) -> None:
@@ -404,7 +476,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_worker_finished(self, summary: object) -> None:
-        if isinstance(summary, Stage2Summary):
+        if isinstance(summary, BatchSummary):
             self._failed_job_count = summary.failed
             self._remaining_job_count = summary.remaining
             self._on_progress_changed(summary.completed, summary.total, summary.succeeded, summary.failed)
@@ -416,6 +488,8 @@ class MainWindow(QMainWindow):
                 completion_text = (
                     f"총 {summary.total}건 중 성공 {summary.succeeded}건, 실패 {summary.failed}건"
                 )
+                if summary.csv_failures:
+                    completion_text += f" · CSV 기록 실패 {summary.csv_failures}건"
                 if summary.remaining:
                     completion_text += f" · 미실행 {summary.remaining}건 보존"
                 self.execution_view.show_completion(
@@ -427,6 +501,12 @@ class MainWindow(QMainWindow):
                     f"작업 중 오류로 중단됐습니다. 남은 {summary.remaining}건을 이어서 실행할 수 있습니다.",
                     title="남은 작업",
                     remaining=summary.remaining,
+                )
+            if summary.csv_failures:
+                QMessageBox.warning(
+                    self, "CSV 기록 실패",
+                    f"CSV에 {summary.csv_failures}건을 기록하지 못했습니다. 로그를 확인하세요.\n"
+                    "CSV를 닫고 설정에서 ‘누락된 CSV 기록 복구’를 누르면 보관된 행을 추가합니다.",
                 )
         elif not self._fatal_error_text:
             self.execution_view.hide_completion()
@@ -466,7 +546,7 @@ class MainWindow(QMainWindow):
     def _request_stop(self) -> None:
         if self._control is not None:
             self._control.request_stop()
-            self._apply_state(BatchState.STOPPING.value, "현재 검색 작업이 끝나는 즉시 작업을 중단합니다.")
+            self._apply_state(BatchState.STOPPING.value, "작업을 중단하고 미완료 항목을 보존합니다.")
             self._append_log("중단 요청")
 
     @Slot()
@@ -475,9 +555,11 @@ class MainWindow(QMainWindow):
             return
         try:
             repository = self._database()
+            config = repository.load_config(self._current_run_id)
+            if not normalize_domains(config.domains):
+                raise ValueError("저장된 작업에 검색 도메인이 없습니다.")
             failed_job_ids = repository.failed_job_ids(self._current_run_id)
             retried = repository.retry_failed_jobs(self._current_run_id)
-            config = repository.load_config(self._current_run_id)
         except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
             QMessageBox.critical(self, "실패 작업 재실행 실패", str(exc))
             return
@@ -518,9 +600,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _confirm_user_action(self) -> None:
-        if self._control is not None:
+        if self._control is not None and self._control.confirm_user_action():
             self.execution_view.set_user_action_confirmed()
-            self._control.confirm_user_action()
             self._append_log("사용자 처리 완료 신호 전송")
 
     @Slot(str)
@@ -534,6 +615,16 @@ class MainWindow(QMainWindow):
     def _apply_state(self, state: str, message: str) -> None:
         active = self._thread is not None and self._thread.isRunning()
         self.execution_view.set_run_state(state, message, active=active)
+        self.header_status_pill.setText(self.execution_view.state_label.text())
+        self.header_status_pill.setProperty(
+            "status", self.execution_view.state_label.property("status")
+        )
+        self.header_status_pill.style().unpolish(self.header_status_pill)
+        self.header_status_pill.style().polish(self.header_status_pill)
+        if state == BatchState.USER_ACTION_REQUIRED.value and (
+            self._control is None or not self._control.user_action_pending
+        ):
+            self.execution_view.set_user_action_confirmed()
 
     def _set_inputs_enabled(self, enabled: bool) -> None:
         self.execution_view.set_input_enabled(enabled)

@@ -18,7 +18,7 @@ from site_capture.errors import (
     BrowserDisconnectedError,
     CdpError,
     RunCancelled,
-    Stage1Error,
+    CaptureError,
     UserActionRequiredError,
 )
 from site_capture.google import GoogleSearchPage, _REGION_SCRIPT, _STATE_SCRIPT
@@ -28,7 +28,7 @@ from site_capture.execution import (
     JobStatus,
     JobUpdate,
     RunnerCallbacks,
-    Stage2Summary,
+    BatchSummary,
 )
 from site_capture.gui.results_view import short_failure_reason
 from site_capture.gui.main_window import MainWindow
@@ -36,7 +36,7 @@ from site_capture.gui.worker import BatchWorker
 from site_capture.keyword_io import normalize_keywords, read_keyword_text_file
 from site_capture.models import CaptureRect, CaptureResult, PageState, RunConfig
 from site_capture.persistence import JobRepository, RunStatus
-from site_capture.stage2_runner import Stage2Runner
+from site_capture.runner import BatchRunner
 
 
 class _WorkerReceiver(QObject):
@@ -44,12 +44,12 @@ class _WorkerReceiver(QObject):
         super().__init__()
         self.loop = loop
         self.gui_thread = gui_thread
-        self.summary: Stage2Summary | None = None
+        self.summary: BatchSummary | None = None
         self.received_on_gui_thread = False
 
     @Slot(object)
     def receive(self, summary: object) -> None:
-        self.summary = summary if isinstance(summary, Stage2Summary) else None
+        self.summary = summary if isinstance(summary, BatchSummary) else None
         self.received_on_gui_thread = QThread.currentThread() == self.gui_thread
         self.loop.quit()
 
@@ -199,8 +199,8 @@ class CdpConnectionTests(unittest.TestCase):
         self.assertFalse(connection.connected)
 
 
-class Stage2RunnerTests(unittest.TestCase):
-    def _runner(self, callbacks: RunnerCallbacks | None = None) -> Stage2Runner:
+class BatchRunnerTests(unittest.TestCase):
+    def _runner(self, callbacks: RunnerCallbacks | None = None) -> BatchRunner:
         config = RunConfig(
             keywords=("keyword",),
             domains=("example.com",),
@@ -209,7 +209,7 @@ class Stage2RunnerTests(unittest.TestCase):
             search_mode="direct-url",
             timeout_seconds=20.0,
         )
-        return Stage2Runner(config, BatchControl(), callbacks)
+        return BatchRunner(config, BatchControl(), callbacks)
 
     def _capture_result(self) -> CaptureResult:
         return CaptureResult(
@@ -236,23 +236,23 @@ class Stage2RunnerTests(unittest.TestCase):
         page = MagicMock()
 
         with patch(
-            "site_capture.stage2_runner.locate_chrome",
+            "site_capture.runner.locate_chrome",
             return_value=Path("chrome.exe"),
         ), patch(
-            "site_capture.stage2_runner.ChromeSession",
+            "site_capture.runner.ChromeSession",
             return_value=session,
         ), patch(
-            "site_capture.stage2_runner.CdpConnection",
+            "site_capture.runner.CdpConnection",
             return_value=cdp,
         ) as cdp_factory, patch(
-            "site_capture.stage2_runner.GoogleSearchPage",
+            "site_capture.runner.GoogleSearchPage",
             return_value=page,
         ):
             runner._open_browser()
 
         checkpoint = cdp_factory.call_args.kwargs["checkpoint"]
         self.assertIs(checkpoint.__self__, runner)
-        self.assertIs(checkpoint.__func__, Stage2Runner._checkpoint)
+        self.assertIs(checkpoint.__func__, BatchRunner._checkpoint)
 
     def test_execute_one_with_retry_succeeds_on_second_attempt(self) -> None:
         logs: list[str] = []
@@ -264,7 +264,7 @@ class Stage2RunnerTests(unittest.TestCase):
         with patch.object(
             runner,
             "_execute_one",
-            side_effect=[Stage1Error("temporary"), result],
+            side_effect=[CaptureError("temporary"), result],
         ) as execute_one, patch.object(runner, "_reset_page_for_retry") as reset_page, patch.object(
             runner, "_interruptible_sleep"
         ) as sleep:
@@ -290,11 +290,11 @@ class Stage2RunnerTests(unittest.TestCase):
         with patch.object(
             runner,
             "_execute_one",
-            side_effect=Stage1Error("persistent"),
+            side_effect=CaptureError("persistent"),
         ) as execute_one, patch.object(runner, "_reset_page_for_retry") as reset_page, patch.object(
             runner, "_interruptible_sleep"
         ) as sleep:
-            with self.assertRaisesRegex(Stage1Error, "persistent"):
+            with self.assertRaisesRegex(CaptureError, "persistent"):
                 runner._execute_one_with_retry(
                     page,
                     cdp,
@@ -342,15 +342,15 @@ class Stage2RunnerTests(unittest.TestCase):
         page_two = MagicMock()
 
         with tempfile.TemporaryDirectory() as directory, patch(
-            "site_capture.stage2_runner.locate_chrome", return_value=Path("chrome.exe")
+            "site_capture.runner.locate_chrome", return_value=Path("chrome.exe")
         ), patch(
-            "site_capture.stage2_runner.ChromeSession",
+            "site_capture.runner.ChromeSession",
             side_effect=[session_one, session_two],
         ) as chrome_factory, patch(
-            "site_capture.stage2_runner.CdpConnection",
+            "site_capture.runner.CdpConnection",
             side_effect=[cdp_one, cdp_two],
         ) as cdp_factory, patch(
-            "site_capture.stage2_runner.GoogleSearchPage",
+            "site_capture.runner.GoogleSearchPage",
             side_effect=[page_one, page_two],
         ), patch.object(
             runner,
@@ -382,15 +382,15 @@ class Stage2RunnerTests(unittest.TestCase):
         session_two.get_page_target.return_value = {"webSocketDebuggerUrl": "ws://two"}
 
         with tempfile.TemporaryDirectory() as directory, patch(
-            "site_capture.stage2_runner.locate_chrome", return_value=Path("chrome.exe")
+            "site_capture.runner.locate_chrome", return_value=Path("chrome.exe")
         ), patch(
-            "site_capture.stage2_runner.ChromeSession",
+            "site_capture.runner.ChromeSession",
             side_effect=[session_one, session_two],
         ) as chrome_factory, patch(
-            "site_capture.stage2_runner.CdpConnection",
+            "site_capture.runner.CdpConnection",
             side_effect=[MagicMock(), MagicMock()],
         ), patch(
-            "site_capture.stage2_runner.GoogleSearchPage",
+            "site_capture.runner.GoogleSearchPage",
             side_effect=[MagicMock(), MagicMock()],
         ), patch.object(
             runner,
@@ -418,7 +418,7 @@ class Stage2RunnerTests(unittest.TestCase):
         with patch.object(runner, "_open_browser", return_value=browser), patch.object(
             runner,
             "_execute_one_with_retry",
-            side_effect=Stage1Error("capture area unavailable"),
+            side_effect=CaptureError("capture area unavailable"),
         ), patch.object(runner, "_close_browser"):
             summary = runner.run()
 
@@ -426,7 +426,7 @@ class Stage2RunnerTests(unittest.TestCase):
         self.assertEqual(summary.failed, 1)
         self.assertIn("키워드: keyword", detail)
         self.assertIn("도메인: example.com", detail)
-        self.assertIn("예외: Stage1Error: capture area unavailable", detail)
+        self.assertIn("예외: CaptureError: capture area unavailable", detail)
         self.assertIn("Traceback", detail)
 
     def test_recovery_failure_marks_current_job_failed_and_preserves_remaining_job(self) -> None:
@@ -442,13 +442,13 @@ class Stage2RunnerTests(unittest.TestCase):
             )
             repository = JobRepository(root / "jobs.db")
             run_id = repository.create_run(config)
-            runner = Stage2Runner(config, BatchControl(), repository=repository, run_id=run_id)
+            runner = BatchRunner(config, BatchControl(), repository=repository, run_id=run_id)
             initial_browser = (MagicMock(), MagicMock(), MagicMock())
 
             with patch.object(
                 runner,
                 "_open_browser",
-                side_effect=[initial_browser, Stage1Error("restart failed")],
+                side_effect=[initial_browser, CaptureError("restart failed")],
             ), patch.object(
                 runner,
                 "_execute_one_with_retry",
@@ -480,9 +480,9 @@ class Stage2RunnerTests(unittest.TestCase):
             repository = JobRepository(root / "jobs.db")
             run_id = repository.create_run(config)
             first_job, second_job = repository.pending_jobs(run_id)
-            repository.mark_job_failed(first_job.id, Stage1Error("first failed"))
+            repository.mark_job_failed(first_job.id, CaptureError("first failed"))
             repository.retry_failed_jobs(run_id)
-            runner = Stage2Runner(
+            runner = BatchRunner(
                 config,
                 BatchControl(),
                 repository=repository,
@@ -566,8 +566,8 @@ class Stage2RunnerTests(unittest.TestCase):
             def wait_document_ready(self) -> None:
                 return None
 
-            def current_url(self) -> str:
-                return "https://www.google.com/search?q=keyword"
+            def verified_result(self, query: str) -> tuple[PageState, str]:
+                return PageState.SEARCH_RESULTS, "https://www.google.com/search?q=site%3Aexample.com+keyword"
 
         config = RunConfig(
             keywords=("keyword",),
@@ -585,12 +585,12 @@ class Stage2RunnerTests(unittest.TestCase):
                 control.confirm_user_action(),
             ),
         )
-        runner = Stage2Runner(config, control, callbacks)
+        runner = BatchRunner(config, control, callbacks)
 
-        with patch("site_capture.stage2_runner.capture_png", return_value=b"png"), patch(
-            "site_capture.stage2_runner.validate_png", return_value=(300, 100)
-        ), patch("site_capture.stage2_runner.sha256_hex", return_value="a" * 64), patch(
-            "site_capture.stage2_runner.atomic_write_bytes"
+        with patch("site_capture.runner.capture_png", return_value=b"png"), patch(
+            "site_capture.runner.validate_png", return_value=(300, 100)
+        ), patch("site_capture.runner.sha256_hex", return_value="a" * 64), patch(
+            "site_capture.runner.save_capture"
         ):
             result = runner._execute_one(
                 CaptureCaptchaPage(),
@@ -620,7 +620,7 @@ class Stage2RunnerTests(unittest.TestCase):
                 control.confirm_user_action(),
             ),
         )
-        runner = Stage2Runner(self._runner().config, control, callbacks)
+        runner = BatchRunner(self._runner().config, control, callbacks)
 
         state = runner._resolve_user_action(UserActionPage(), PageState.CAPTCHA_REQUIRED)
 
@@ -638,15 +638,15 @@ class Stage2RunnerTests(unittest.TestCase):
             def stable_main_rect(self) -> CaptureRect:
                 return CaptureRect(0, 0, 640, 800, "result-card-fallback")
 
-            def current_url(self) -> str:
-                return "https://www.google.com/search?q=keyword"
+            def verified_result(self, query: str) -> tuple[PageState, str]:
+                return PageState.SEARCH_RESULTS, "https://www.google.com/search?q=site%3Aexample.com+keyword"
 
         logs: list[str] = []
         runner = self._runner(RunnerCallbacks(log=logs.append))
-        with patch("site_capture.stage2_runner.capture_png", return_value=b"png"), patch(
-            "site_capture.stage2_runner.validate_png", return_value=(640, 800)
-        ), patch("site_capture.stage2_runner.sha256_hex", return_value="a" * 64), patch(
-            "site_capture.stage2_runner.atomic_write_bytes"
+        with patch("site_capture.runner.capture_png", return_value=b"png"), patch(
+            "site_capture.runner.validate_png", return_value=(640, 800)
+        ), patch("site_capture.runner.sha256_hex", return_value="a" * 64), patch(
+            "site_capture.runner.save_capture"
         ):
             result = runner._execute_one(
                 FallbackPage(),
@@ -667,7 +667,7 @@ class GuiModelTests(unittest.TestCase):
 
     def test_event_models_have_expected_values(self) -> None:
         update = JobUpdate(1, 1, "키워드", "도메인", "site:도메인 키워드", JobStatus.PENDING)
-        summary = Stage2Summary(total=1)
+        summary = BatchSummary(total=1)
         callbacks = RunnerCallbacks()
         self.assertEqual(BatchState.RUNNING.value, "running")
         self.assertEqual(update.status, JobStatus.PENDING)
@@ -703,7 +703,7 @@ class GuiModelTests(unittest.TestCase):
                 "first cause\nfull detail",
             )
         )
-        window._on_worker_finished(Stage2Summary(total=1, completed=1, failed=1))
+        window._on_worker_finished(BatchSummary(total=1, completed=1, failed=1))
         window._on_thread_finished()
 
         self.assertEqual(window.results_view.job_table.item(0, 6).text(), "first cause")
@@ -746,7 +746,7 @@ class GuiModelTests(unittest.TestCase):
         window._on_state_changed(BatchState.FAILED.value, "Chrome 재실행 실패")
 
         window._on_worker_finished(
-            Stage2Summary(total=2, completed=1, failed=1, remaining=1)
+            BatchSummary(total=2, completed=1, failed=1, remaining=1)
         )
         window._on_thread_finished()
 
@@ -768,7 +768,8 @@ class GuiModelTests(unittest.TestCase):
                 window.execution_view.add_domain(domain)
             window.settings_view.set_output_directory(Path(directory))
 
-            config = window._build_config()
+            with patch.object(window, "_profile_directory", return_value=Path(directory) / "profile"):
+                config = window._build_config()
 
             self.assertEqual(config.domains, ("example.com", "sub.example.com"))
             window.close()
@@ -799,9 +800,8 @@ class GuiModelTests(unittest.TestCase):
             window._prepare_job_table(config)
             with patch.object(window, "_database", return_value=repository), patch.object(
                 window, "_start"
-            ) as start, patch(
-                "site_capture.gui.main_window.QMessageBox.question",
-                return_value=QMessageBox.StandardButton.Yes,
+            ) as start, patch.object(
+                window, "_ask_resume_action", return_value=QMessageBox.ButtonRole.AcceptRole,
             ):
                 window._check_resume_job()
 
@@ -826,9 +826,8 @@ class GuiModelTests(unittest.TestCase):
             repository = JobRepository(Path(directory) / "jobs.db")
             run_id = repository.create_run(config)
             window = MainWindow()
-            with patch.object(window, "_database", return_value=repository), patch(
-                "site_capture.gui.main_window.QMessageBox.question",
-                return_value=QMessageBox.StandardButton.No,
+            with patch.object(window, "_database", return_value=repository), patch.object(
+                window, "_ask_resume_action", return_value=QMessageBox.ButtonRole.DestructiveRole,
             ):
                 window._check_resume_job()
 
@@ -866,20 +865,20 @@ class GuiModelTests(unittest.TestCase):
             ) -> None:
                 pass
 
-            def run(self) -> Stage2Summary:
-                return Stage2Summary(total=1, completed=1, succeeded=1)
+            def run(self) -> BatchSummary:
+                return BatchSummary(total=1, completed=1, succeeded=1)
 
         with tempfile.TemporaryDirectory() as db_directory, patch(
             "site_capture.gui.worker.application_data_directory",
             return_value=Path(db_directory),
-        ), patch("site_capture.gui.worker.Stage2Runner", FakeRunner):
+        ), patch("site_capture.gui.worker.BatchRunner", FakeRunner):
             thread.started.connect(worker.run)
             thread.start()
             QTimer.singleShot(2000, loop.quit)
             loop.exec()
         self.assertTrue(thread.wait(2000))
         self.assertTrue(receiver.received_on_gui_thread)
-        self.assertEqual(receiver.summary, Stage2Summary(total=1, completed=1, succeeded=1))
+        self.assertEqual(receiver.summary, BatchSummary(total=1, completed=1, succeeded=1))
 
 
 if __name__ == "__main__":

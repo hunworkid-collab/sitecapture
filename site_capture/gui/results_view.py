@@ -4,12 +4,14 @@ from pathlib import Path
 from typing import Final
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QScrollArea,
     QSizePolicy,
     QStyle,
@@ -42,6 +44,11 @@ _DB_STATUS_TEXT = {
     "cancelled": "중단",
 }
 _MAX_REASON_LENGTH: Final = 96
+_SUCCESS_STATUS_KEYS: Final = frozenset(
+    {"success", "no_results_captured", "완료", "성공", "결과 없음"}
+)
+_FAILED_STATUS_KEYS: Final = frozenset({"failed", "실패"})
+_ACTIVE_STATUS_KEYS: Final = frozenset({"pending", "running", "대기", "실행 중"})
 
 
 def short_failure_reason(message: str) -> str:
@@ -70,6 +77,26 @@ class ResultsView(QWidget):
             "작업 결과",
             "작업별 저장 상태와 결과 파일을 확인합니다.",
         )
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.status_filter_combo = QComboBox()
+        self.status_filter_combo.addItem("전체 상태", "")
+        self.status_filter_combo.addItem("성공", "success")
+        self.status_filter_combo.addItem("실패", "failed")
+        self.status_filter_combo.addItem("대기·실행 중", "active")
+        self.status_filter_combo.setMinimumWidth(140)
+        self.search_filter_edit = QLineEdit()
+        self.search_filter_edit.setObjectName("searchFilterEdit")
+        self.search_filter_edit.setPlaceholderText("키워드 또는 도메인 필터...")
+        self.search_filter_edit.setClearButtonEnabled(True)
+        self.search_filter_edit.setFixedWidth(260)
+        filter_row.addWidget(self.status_filter_combo)
+        filter_row.addWidget(self.search_filter_edit)
+        filter_row.addStretch(1)
+        table_layout.addLayout(filter_row)
+        self.status_filter_combo.currentIndexChanged.connect(self._apply_filters)
+        self.search_filter_edit.textChanged.connect(self._apply_filters)
+
         self.job_table = QTableWidget(0, 7)
         self.job_table.setHorizontalHeaderLabels(
             ["번호", "키워드", "도메인", "검색식", "상태", "저장 파일", "메시지"]
@@ -107,9 +134,11 @@ class ResultsView(QWidget):
         )
 
     def resize_to_rows(self) -> None:
-        self.resize_table_to_rows(self.job_table, maximum_rows=8)
+        self.resize_table_to_rows(self.job_table, maximum_rows=20)
 
     def prepare_jobs(self, config: RunConfig) -> int:
+        self.status_filter_combo.setCurrentIndex(0)
+        self.search_filter_edit.clear()
         jobs = build_search_jobs(config)
         self.job_table.clearContents()
         self.job_table.setRowCount(len(jobs))
@@ -127,6 +156,8 @@ class ResultsView(QWidget):
                 )
             ):
                 self.job_table.setItem(row, column, QTableWidgetItem(value))
+            self._set_status_style(row, JobStatus.PENDING.value)
+        self._apply_filters()
         return len(jobs)
 
     def restore_jobs(self, rows: list[tuple[int, str, str, str]]) -> None:
@@ -135,6 +166,7 @@ class ResultsView(QWidget):
             if row < 0 or row >= self.job_table.rowCount():
                 continue
             self._set_table_text(row, 4, _DB_STATUS_TEXT.get(status, status))
+            self._set_status_style(row, status)
             self._set_saved_file_cell(
                 row,
                 Path(screenshot_path) if screenshot_path else None,
@@ -146,12 +178,14 @@ class ResultsView(QWidget):
             )
             self._set_table_text(row, 6, message)
             self._set_failure_row_style(row, status == "failed")
+        self._apply_filters()
 
     def apply_job_update(self, update: JobUpdate) -> bool:
         row = update.index - 1
         if row < 0 or row >= self.job_table.rowCount():
             return False
         self._set_table_text(row, 4, _JOB_TEXT[update.status])
+        self._set_status_style(row, update.status.value)
         self._set_saved_file_cell(row, update.path)
         message = (
             short_failure_reason(update.message)
@@ -163,6 +197,7 @@ class ResultsView(QWidget):
         if message_item is not None:
             message_item.setToolTip(update.message)
         self._set_failure_row_style(row, update.status is JobStatus.FAILED)
+        self._apply_filters()
         sequence_item = self.job_table.item(row, 0)
         if sequence_item is not None:
             self.job_table.scrollToItem(sequence_item)
@@ -191,7 +226,8 @@ class ResultsView(QWidget):
         if item is None:
             item = QTableWidgetItem()
             self.job_table.setItem(row, 5, item)
-        item.setText(path.name)
+        item.setText("")
+        item.setData(Qt.ItemDataRole.UserRole, path.name)
         item.setToolTip(str(path))
 
         cell = QWidget()
@@ -219,6 +255,56 @@ class ResultsView(QWidget):
         layout.addWidget(filename_label, 1)
         layout.addWidget(open_folder_button)
         self.job_table.setCellWidget(row, 5, cell)
+
+    def _set_status_style(self, row: int, status_key: str) -> None:
+        item = self.job_table.item(row, 4)
+        if item is None:
+            return
+        item.setData(Qt.ItemDataRole.UserRole, status_key)
+        font = QFont(item.font())
+        font.setBold(True)
+        item.setFont(font)
+        if status_key in _SUCCESS_STATUS_KEYS:
+            item.setForeground(QColor("#15803D"))
+        elif status_key in _FAILED_STATUS_KEYS:
+            item.setForeground(QColor("#DC2626"))
+        elif status_key in ("running", "실행 중"):
+            item.setForeground(QColor("#1D4ED8"))
+        else:
+            item.setForeground(QColor("#64748B"))
+
+    def _apply_filters(self) -> None:
+        status_filter = str(self.status_filter_combo.currentData() or "")
+        query = self.search_filter_edit.text().strip().lower()
+        for row in range(self.job_table.rowCount()):
+            keyword = (self.job_table.item(row, 1).text() if self.job_table.item(row, 1) else "").lower()
+            domain = (self.job_table.item(row, 2).text() if self.job_table.item(row, 2) else "").lower()
+            status_item = self.job_table.item(row, 4)
+            status_key = (
+                str(status_item.data(Qt.ItemDataRole.UserRole) or "")
+                if status_item is not None
+                else ""
+            )
+            status_text = status_item.text() if status_item is not None else ""
+            matches_query = not query or query in keyword or query in domain
+            if status_filter == "success":
+                matches_status = (
+                    status_key in _SUCCESS_STATUS_KEYS
+                    or status_text in _SUCCESS_STATUS_KEYS
+                )
+            elif status_filter == "failed":
+                matches_status = (
+                    status_key in _FAILED_STATUS_KEYS
+                    or status_text in _FAILED_STATUS_KEYS
+                )
+            elif status_filter == "active":
+                matches_status = (
+                    status_key in _ACTIVE_STATUS_KEYS
+                    or status_text in _ACTIVE_STATUS_KEYS
+                )
+            else:
+                matches_status = True
+            self.job_table.setRowHidden(row, not (matches_query and matches_status))
 
     def _set_failure_row_style(self, row: int, failed: bool) -> None:
         background = QBrush(QColor("#ffe8e8")) if failed else QBrush()

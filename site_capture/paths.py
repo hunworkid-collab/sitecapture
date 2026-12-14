@@ -85,15 +85,19 @@ def build_output_path(
     domain: str,
     keyword: str,
     overwrite: bool,
+    write_metadata: bool = True,
 ) -> Path:
     date_text = captured_at.strftime("%Y-%m-%d")
     directory = output_root / date_text / safe_component(domain, max_length=80)
     base = directory / f"{date_text}_{safe_component(keyword)}.png"
-    if overwrite or not base.exists():
+    metadata_exists = base.with_suffix(".json").exists()
+    if overwrite and (not metadata_exists or (write_metadata and base.exists())):
+        return base
+    if not base.exists() and not metadata_exists:
         return base
 
     for index in range(2, 10000):
         candidate = base.with_name(f"{base.stem}_{index}{base.suffix}")
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.with_suffix(".json").exists():
             return candidate
     raise RuntimeError(f"동일 파일명 충돌이 너무 많습니다: {base}")

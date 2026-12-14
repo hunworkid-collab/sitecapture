@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication
+from PySide6.QtWidgets import QApplication, QHeaderView, QScrollArea, QStyle, QStyleOptionGroupBox
 
-from site_capture.execution import JobStatus, JobUpdate, Stage2Summary
+from site_capture.execution import BatchState, JobStatus, JobUpdate, BatchSummary
 from site_capture.gui.main_window import MainWindow
+from site_capture.gui.theme import GUI_STYLE_SHEET
+from site_capture.models import RunConfig
 
 
 class MainWindowLayoutTests(unittest.TestCase):
@@ -61,7 +66,7 @@ class MainWindowLayoutTests(unittest.TestCase):
             )
         )
         window._on_worker_finished(
-            Stage2Summary(total=1, completed=1, succeeded=1)
+            BatchSummary(total=1, completed=1, succeeded=1)
         )
 
         self.assertEqual(window.execution_view.domain_list.count(), 1)
@@ -171,3 +176,180 @@ class MainWindowLayoutTests(unittest.TestCase):
             window.log_view.log_header_layout.itemAt(2).widget(),
             window.log_view.clear_log_button,
         )
+        self.assertIs(
+            window.log_view.log_header_layout.itemAt(3).widget(),
+            window.log_view.copy_log_button,
+        )
+
+    def test_copy_log_button_copies_logs_and_console_uses_system_fixed_font(self) -> None:
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window._append_log("첫 번째 로그")
+        window._append_log("두 번째 로그")
+
+        window.log_view.copy_log_button.click()
+
+        clipboard = QGuiApplication.clipboard()
+        self.assertIsNotNone(clipboard)
+        self.assertEqual(clipboard.text(), window.log_view.log_edit.toPlainText())
+        self.assertIn("첫 번째 로그", clipboard.text())
+        self.assertNotIn("D2Coding", GUI_STYLE_SHEET)
+        self.assertEqual(
+            window.log_view.log_edit.font().family(),
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family(),
+        )
+
+    def test_results_filtering_includes_no_results_captured_and_resets_on_new_run(
+        self,
+    ) -> None:
+        window = MainWindow()
+        self.addCleanup(window.close)
+        results = window.results_view
+        window.workspace_tabs.setCurrentWidget(results)
+        window.show()
+        self.application.processEvents()
+        self.assertGreaterEqual(results.search_filter_edit.width(), 240)
+
+        config = RunConfig(
+            keywords=("사과", "배"),
+            domains=("alpha.com", "beta.com"),
+            output_root=Path("/tmp/out"),
+            profile_dir=Path("/tmp/profile"),
+        )
+        total = results.prepare_jobs(config)
+        self.assertEqual(total, 4)
+
+        results.restore_jobs(
+            [
+                (1, "success", "/tmp/1.png", ""),
+                (2, "no_results_captured", "/tmp/2.png", "검색 결과 없음"),
+                (3, "failed", "", "오류 발생"),
+                (4, "running", "", ""),
+            ]
+        )
+
+        self.assertEqual(results.job_table.item(1, 4).text(), "결과 없음")
+        self.assertEqual(
+            results.job_table.item(1, 4).foreground().color(),
+            QColor("#15803D"),
+        )
+
+        results.status_filter_combo.setCurrentIndex(
+            results.status_filter_combo.findData("success")
+        )
+        self.assertFalse(results.job_table.isRowHidden(0))
+        self.assertFalse(results.job_table.isRowHidden(1))
+        self.assertTrue(results.job_table.isRowHidden(2))
+        self.assertTrue(results.job_table.isRowHidden(3))
+
+        results.status_filter_combo.setCurrentIndex(
+            results.status_filter_combo.findData("failed")
+        )
+        self.assertTrue(results.job_table.isRowHidden(0))
+        self.assertTrue(results.job_table.isRowHidden(1))
+        self.assertFalse(results.job_table.isRowHidden(2))
+        self.assertTrue(results.job_table.isRowHidden(3))
+
+        results.status_filter_combo.setCurrentIndex(
+            results.status_filter_combo.findData("active")
+        )
+        self.assertTrue(results.job_table.isRowHidden(0))
+        self.assertTrue(results.job_table.isRowHidden(1))
+        self.assertTrue(results.job_table.isRowHidden(2))
+        self.assertFalse(results.job_table.isRowHidden(3))
+
+        results.status_filter_combo.setCurrentIndex(0)
+        results.search_filter_edit.setText("beta.com")
+        self.assertTrue(results.job_table.isRowHidden(0))
+        self.assertFalse(results.job_table.isRowHidden(1))
+        self.assertTrue(results.job_table.isRowHidden(2))
+        self.assertFalse(results.job_table.isRowHidden(3))
+
+        results.status_filter_combo.setCurrentIndex(
+            results.status_filter_combo.findData("failed")
+        )
+        results.prepare_jobs(config)
+
+        self.assertEqual(results.status_filter_combo.currentIndex(), 0)
+        self.assertEqual(results.search_filter_edit.text(), "")
+        self.assertTrue(
+            all(not results.job_table.isRowHidden(row) for row in range(4))
+        )
+
+    def test_header_status_pill_and_progress_percent_label(self) -> None:
+        window = MainWindow()
+        self.addCleanup(window.close)
+        thread = Mock()
+        thread.isRunning.return_value = True
+        window._thread = thread
+        self.addCleanup(setattr, window, "_thread", None)
+
+        window._apply_state(BatchState.IDLE.value, "대기")
+        self.assertEqual(window.header_status_pill.text(), "대기")
+        self.assertEqual(window.header_status_pill.property("status"), "idle")
+        self.assertEqual(window.execution_view.progress_percent_label.text(), "0%")
+
+        window._on_state_changed(BatchState.RUNNING.value, "실행 중")
+        window._on_progress_changed(2, 5, 2, 0)
+        self.assertEqual(window.header_status_pill.text(), "실행 중 · 2/5")
+        self.assertEqual(window.header_status_pill.property("status"), "running")
+        self.assertEqual(window.execution_view.progress_percent_label.text(), "40%")
+
+        window._on_state_changed(BatchState.PAUSED.value, "일시정지")
+        window._on_progress_changed(2, 5, 2, 0)
+        self.assertEqual(window.header_status_pill.text(), "일시정지")
+        self.assertEqual(window.header_status_pill.property("status"), "warning")
+
+        window._on_state_changed(BatchState.USER_ACTION_REQUIRED.value, "사용자 확인")
+        window._on_progress_changed(3, 5, 3, 0)
+        self.assertEqual(window.header_status_pill.text(), "사용자 조치 필요")
+        self.assertEqual(window.header_status_pill.property("status"), "warning")
+        self.assertEqual(window.execution_view.progress_percent_label.text(), "60%")
+
+        window._on_state_changed(BatchState.RUNNING.value, "재개")
+        window._on_progress_changed(5, 5, 5, 0)
+        self.assertEqual(window.header_status_pill.text(), "실행 중 · 5/5")
+        self.assertEqual(window.execution_view.progress_percent_label.text(), "100%")
+
+        window.execution_view.reset_run(4)
+        self.assertEqual(window.execution_view.progress_percent_label.text(), "0%")
+
+    def test_tab_bar_row_background_and_advanced_settings_title_stay_aligned(self) -> None:
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.show()
+        self.application.processEvents()
+
+        self.assertTrue(
+            window.workspace_tabs.testAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        )
+        image = window.grab().toImage()
+        tab_y = (
+            window.workspace_tabs.mapTo(window, window.workspace_tabs.tabBar().pos()).y()
+            + 10
+        )
+        self.assertEqual(image.pixelColor(10, tab_y).name(), "#ffffff")
+        self.assertEqual(
+            image.pixelColor(window.width() - 20, tab_y).name(),
+            "#ffffff",
+        )
+
+        window.workspace_tabs.setCurrentWidget(window.settings_view)
+        self.application.processEvents()
+        group = window.settings_view.advanced_settings
+        option = QStyleOptionGroupBox()
+        group.initStyleOption(option)
+        frame_rect = group.style().subControlRect(
+            QStyle.ComplexControl.CC_GroupBox,
+            option,
+            QStyle.SubControl.SC_GroupBoxFrame,
+            group,
+        )
+        title_rect = group.style().subControlRect(
+            QStyle.ComplexControl.CC_GroupBox,
+            option,
+            QStyle.SubControl.SC_GroupBoxLabel,
+            group,
+        )
+        self.assertEqual(frame_rect.top(), 0)
+        self.assertGreaterEqual(title_rect.top(), frame_rect.top() + 8)

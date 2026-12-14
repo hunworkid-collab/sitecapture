@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Chrome CDP 기반 Google site 검색결과 본문 캡처 — 1단계 CLI."""
+"""Chrome CDP 기반 Google site 검색결과 본문 캡처 — CLI."""
 
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
-from site_capture.errors import Stage1Error
+from site_capture.errors import CaptureError
 from site_capture.execution import BatchControl, RunnerCallbacks
 from site_capture.keyword_io import normalize_keywords, read_keyword_text_file
+from site_capture.manifest import ResultManifest
 from site_capture.models import RunConfig
 from site_capture.paths import (
     application_data_directory,
@@ -17,7 +19,7 @@ from site_capture.paths import (
     downloads_directory,
 )
 from site_capture.query import normalize_domains
-from site_capture.stage2_runner import Stage2Runner
+from site_capture.runner import BatchRunner
 
 
 def _collect_keywords(values: list[str] | None, file_path: Path | None) -> tuple[str, ...]:
@@ -82,6 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="화면 없이 실행. CAPTCHA/동의 화면이 나오면 처리할 수 없습니다.",
     )
+    parser.add_argument("--retry-csv", action="store_true", help="출력 폴더의 누락된 CSV 행을 다시 기록하고 종료")
     return parser
 
 
@@ -89,13 +92,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.retry_csv:
+            recovery = ResultManifest(args.output_dir.expanduser().resolve()).retry_pending()
+            print(recovery.summary)
+            for error in recovery.errors:
+                print(error, file=sys.stderr)
+            return 2 if recovery.failed else 0
         keywords = _collect_keywords(args.keyword, args.keyword_file)
         domains = normalize_domains(args.domain or [])
         if not domains:
             raise ValueError("--domain으로 검색할 도메인을 하나 이상 입력하세요.")
         if args.viewport_width < 800 or args.viewport_height < 600:
             raise ValueError("viewport는 최소 800×600 이상으로 지정하세요.")
-        if args.timeout <= 0 or args.delay < 0:
+        if not all(map(math.isfinite, (args.timeout, args.delay))) or args.timeout <= 0 or args.delay < 0:
             raise ValueError("timeout은 0보다 크고 delay는 0 이상이어야 합니다.")
 
         config = RunConfig(
@@ -128,8 +137,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"프로필: {display_path(config.profile_dir)}")
         print(f"출력 루트: {display_path(config.output_root)}")
-        summary = Stage2Runner(config, control, callbacks).run()
-    except (ValueError, OSError, Stage1Error) as exc:
+        summary = BatchRunner(config, control, callbacks).run()
+    except (ValueError, OSError, CaptureError) as exc:
         print(f"실행 실패: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
@@ -139,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"작업 종료: 전체 {summary.total}, 성공 {summary.succeeded}, 실패 {summary.failed}"
     )
+    if summary.csv_failures:
+        print(f"CSV 기록 실패 {summary.csv_failures}건. 파일을 닫고 --retry-csv로 복구하세요.", file=sys.stderr)
+        return 2
     return 0 if summary.failed == 0 else 2
 
 

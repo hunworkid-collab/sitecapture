@@ -7,7 +7,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 from ..models import RunConfig
 from ..paths import application_data_directory
 from ..persistence import JobRepository
-from ..stage2_runner import Stage2Runner
+from ..runner import BatchRunner
 from ..execution import BatchControl, RunnerCallbacks
 
 
@@ -17,7 +17,6 @@ class BatchWorker(QObject):
     state_changed = Signal(str, str)
     job_changed = Signal(object)
     progress_changed = Signal(int, int, int, int)
-    user_action_required = Signal(str, str)
     fatal_error = Signal(str)
     finished = Signal(object)
 
@@ -42,7 +41,6 @@ class BatchWorker(QObject):
             state_changed=self.state_changed.emit,
             job_changed=self.job_changed.emit,
             progress_changed=self.progress_changed.emit,
-            user_action_required=self.user_action_required.emit,
         )
         try:
             db_path = application_data_directory() / "data" / "jobs.db"
@@ -59,7 +57,7 @@ class BatchWorker(QObject):
 
             self.run_started.emit(run_id)
 
-            summary = Stage2Runner(
+            summary = BatchRunner(
                 config,
                 self._control,
                 callbacks,

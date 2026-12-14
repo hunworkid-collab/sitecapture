@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import time
 import traceback
 from datetime import datetime
-from pathlib import Path
 
-from .capture import atomic_write_bytes, atomic_write_json, capture_png, sha256_hex, validate_png
+from .capture import capture_png, recover_interrupted_captures, save_capture, sha256_hex, validate_png
 from .cdp import CdpConnection
 from .chrome import ChromeSession, locate_chrome
-from .errors import BrowserDisconnectedError, BrowserRecoveryError, RunCancelled, Stage1Error, UserActionRequiredError
-from .google import GoogleSearchPage
-from .execution import BatchControl, BatchState, JobStatus, JobUpdate, RunnerCallbacks, Stage2Summary
+from .errors import (
+    BrowserDisconnectedError,
+    BrowserRecoveryError,
+    CaptureError,
+    RunCancelled,
+    UserActionRequiredError,
+)
+from .execution import BatchControl, BatchState, BatchSummary, JobStatus, JobUpdate, RunnerCallbacks
+from .google import GoogleSearchPage, search_url_identity
 from .manifest import ResultManifest
 from .models import CaptureRect, CaptureResult, PageState, RunConfig
 from .paths import build_output_path
@@ -17,7 +23,7 @@ from .persistence import JobRepository, RunStatus, StoredJob
 from .query import build_search_jobs
 
 
-class Stage2Runner:
+class BatchRunner:
     def __init__(
         self,
         config: RunConfig,
@@ -34,17 +40,14 @@ class Stage2Runner:
         self.run_id = run_id
         self.selected_job_ids = selected_job_ids
         self._current_state = BatchState.IDLE
-        self._state_before_pause = BatchState.RUNNING
-        self._pause_announced = False
+        self._browser: tuple[ChromeSession, CdpConnection, GoogleSearchPage] | None = None
 
-    def run(self) -> Stage2Summary:
-        session: ChromeSession | None = None
-        cdp: CdpConnection | None = None
+    def run(self) -> BatchSummary:
         work_items: list[tuple[int, str, str, str, StoredJob | None]] = []
 
         if self.repository is not None and self.run_id is not None:
             total, completed, succeeded, failed = self.repository.run_counts(self.run_id)
-            summary = Stage2Summary(
+            summary = BatchSummary(
                 total=total,
                 completed=completed,
                 succeeded=succeeded,
@@ -59,7 +62,7 @@ class Stage2Runner:
                 work_items.append((job.sequence, job.keyword_original, job.domain, job.query, job))
         else:
             jobs = build_search_jobs(self.config)
-            summary = Stage2Summary(total=len(jobs))
+            summary = BatchSummary(total=len(jobs))
             work_items.extend(
                 (job.sequence, job.keyword_normalized, job.domain, job.query, None)
                 for job in jobs
@@ -69,7 +72,9 @@ class Stage2Runner:
 
         try:
             self._set_state(BatchState.PREPARING, "Chrome 실행을 준비합니다.")
-            session, cdp, page = self._open_browser()
+            for message in recover_interrupted_captures(self.config.output_root):
+                self.callbacks.log(message)
+            self._browser = self._open_browser()
             self._set_state(BatchState.RUNNING, "검색 작업을 시작합니다.")
             self._emit_progress(summary)
 
@@ -80,10 +85,7 @@ class Stage2Runner:
                     self._interruptible_sleep(self.config.delay_between_jobs_seconds)
 
                 try:
-                    result, session, cdp, page = self._run_one_job(
-                        session,
-                        cdp,
-                        page,
+                    result = self._run_one_job(
                         sequence,
                         summary.total,
                         keyword,
@@ -140,6 +142,8 @@ class Stage2Runner:
                 )
 
             completion_message = f"완료: 성공 {summary.succeeded}, 실패 {summary.failed}"
+            if summary.csv_failures:
+                completion_message += f", CSV 기록 실패 {summary.csv_failures}건"
             if self.repository is not None and self.run_id is not None:
                 summary.remaining = self.repository.finalize_run(
                     self.run_id,
@@ -166,20 +170,17 @@ class Stage2Runner:
             self._set_state(BatchState.FAILED, str(exc))
             raise
         finally:
-            self._close_browser(session, cdp)
+            self._close_browser()
 
     def _run_one_job(
         self,
-        session: ChromeSession,
-        cdp: CdpConnection,
-        page: GoogleSearchPage,
         sequence: int,
         total: int,
         keyword: str,
         domain: str,
         query: str,
         stored_job: StoredJob | None,
-    ) -> tuple[CaptureResult, ChromeSession, CdpConnection, GoogleSearchPage]:
+    ) -> CaptureResult:
         self.callbacks.job_changed(
             JobUpdate(sequence, total, keyword, domain, query, JobStatus.RUNNING, "검색 중")
         )
@@ -190,7 +191,9 @@ class Stage2Runner:
         browser_restart_used = False
         while True:
             try:
-                result = self._execute_one_with_retry(
+                assert self._browser is not None
+                _, cdp, page = self._browser
+                return self._execute_one_with_retry(
                     page,
                     cdp,
                     keyword,
@@ -198,18 +201,19 @@ class Stage2Runner:
                     query,
                     max_attempts=stored_job.max_attempts if stored_job is not None else self.config.max_attempts,
                 )
-                return result, session, cdp, page
             except BrowserDisconnectedError as exc:
                 if browser_restart_used:
-                    raise
+                    raise BrowserRecoveryError("Chrome 재실행 후 다시 연결이 끊겼습니다.") from exc
                 browser_restart_used = True
                 self.callbacks.log(f"Chrome/CDP 연결이 종료되었습니다: {exc}")
                 self.callbacks.log("Chrome을 다시 실행하고 현재 작업을 한 번 재시도합니다.")
-                self._close_browser(session, cdp, force=True)
+                self._close_browser(force=True)
                 self._interruptible_sleep(1.0)
                 try:
-                    session, cdp, page = self._open_browser()
-                except (KeyError, OSError, Stage1Error) as exc:
+                    self._browser = self._open_browser()
+                except RunCancelled:
+                    raise
+                except (KeyError, OSError, CaptureError) as exc:
                     raise BrowserRecoveryError(
                         "Chrome/CDP 재실행에 실패했습니다. 남은 작업을 중단합니다.",
                         method="browser-restart",
@@ -218,7 +222,7 @@ class Stage2Runner:
     def _record_successful_job(
         self,
         manifest: ResultManifest,
-        summary: Stage2Summary,
+        summary: BatchSummary,
         sequence: int,
         keyword: str,
         domain: str,
@@ -238,6 +242,7 @@ class Stage2Runner:
             )
             self.callbacks.log(f"결과 CSV 기록: {csv_path}")
         except Exception as csv_error:
+            summary.csv_failures += 1
             self.callbacks.log(f"results.csv 기록 실패: {csv_error}")
         summary.completed += 1
         summary.succeeded += 1
@@ -261,7 +266,7 @@ class Stage2Runner:
     def _record_failed_job(
         self,
         manifest: ResultManifest,
-        summary: Stage2Summary,
+        summary: BatchSummary,
         sequence: int,
         keyword: str,
         domain: str,
@@ -281,6 +286,7 @@ class Stage2Runner:
             )
             self.callbacks.log(f"실패 결과 CSV 기록: {csv_path}")
         except Exception as csv_error:
+            summary.csv_failures += 1
             self.callbacks.log(f"results.csv 기록 실패: {csv_error}")
         summary.completed += 1
         summary.failed += 1
@@ -325,12 +331,13 @@ class Stage2Runner:
             target = session.get_page_target()
             websocket_url = target.get("webSocketDebuggerUrl")
             if not websocket_url:
-                raise Stage1Error("Chrome 페이지 Target의 WebSocket 주소가 없습니다.")
+                raise CaptureError("Chrome 페이지 Target의 WebSocket 주소가 없습니다.")
 
             cdp = CdpConnection(
                 str(websocket_url),
                 default_timeout=self.config.timeout_seconds,
                 checkpoint=self._checkpoint,
+                clock=self.control.active_time,
             )
             cdp.connect()
             page = GoogleSearchPage(
@@ -341,6 +348,7 @@ class Stage2Runner:
                 stabilization_interval_seconds=self.config.stabilization_interval_seconds,
                 stabilization_required_count=self.config.stabilization_required_count,
                 checkpoint=self._checkpoint,
+                clock=self.control.active_time,
             )
             page.initialize()
             self.callbacks.log("Chrome/CDP 연결 완료")
@@ -368,11 +376,9 @@ class Stage2Runner:
 
             try:
                 return self._execute_one(page, cdp, keyword, domain, query)
-            except RunCancelled:
+            except (RunCancelled, BrowserDisconnectedError, UserActionRequiredError):
                 raise
-            except BrowserDisconnectedError:
-                raise
-            except Stage1Error as exc:
+            except CaptureError as exc:
                 if attempt >= retry_limit:
                     raise
 
@@ -381,7 +387,7 @@ class Stage2Runner:
                 self._reset_page_for_retry(cdp)
                 self._interruptible_sleep(2.0)
 
-        raise Stage1Error(f"검색 재시도 실패: {query}")
+        raise CaptureError(f"검색 재시도 실패: {query}")
 
     def _reset_page_for_retry(self, cdp: CdpConnection) -> None:
         try:
@@ -411,16 +417,16 @@ class Stage2Runner:
             page.open_google_home()
             state = self._resolve_user_action(page, page.page_state())
             if state == PageState.NETWORK_ERROR:
-                raise Stage1Error("Google 홈을 불러오지 못했습니다.")
+                raise CaptureError("Google 홈을 불러오지 못했습니다.")
             page.submit_search_box(query)
         else:
             page.search_direct_url(query)
 
         state = self._resolve_user_action(page, page.wait_for_terminal_state())
         if state == PageState.NETWORK_ERROR:
-            raise Stage1Error("Google 검색 결과 페이지에 네트워크 오류가 있습니다.")
+            raise CaptureError("Google 검색 결과 페이지에 네트워크 오류가 있습니다.")
         if state not in {PageState.SEARCH_RESULTS, PageState.NO_RESULTS}:
-            raise Stage1Error(f"예상하지 못한 페이지 상태: {state.value}")
+            raise CaptureError(f"예상하지 못한 페이지 상태: {state.value}")
 
         self._checkpoint()
         rect = self._capture_rect_after_user_action(page)
@@ -429,7 +435,11 @@ class Stage2Runner:
                 "Google 기본 본문 선택자를 찾지 못해 검색결과 카드 기준으로 캡처 영역을 계산했습니다."
             )
         self._checkpoint()
+        state, search_url = page.verified_result(query)
         png = capture_png(cdp, rect)
+        final_state, final_url = page.verified_result(query)
+        if final_state != state or search_url_identity(final_url) != search_url_identity(search_url):
+            raise CaptureError("캡처 중 검색결과가 변경되었습니다.")
         png_width, png_height = validate_png(png)
         digest = sha256_hex(png)
         captured_at = datetime.now().astimezone()
@@ -439,38 +449,11 @@ class Stage2Runner:
             domain=domain,
             keyword=keyword,
             overwrite=self.config.overwrite,
+            write_metadata=self.config.write_metadata,
         )
         self._checkpoint()
-        atomic_write_bytes(destination, png)
-
-        metadata_path: Path | None = None
-        search_url = page.current_url()
-        if self.config.write_metadata:
-            metadata_path = destination.with_suffix(".json")
-            atomic_write_json(
-                metadata_path,
-                {
-                    "keyword": keyword,
-                    "domain": domain,
-                    "query": query,
-                    "page_state": state.value,
-                    "captured_at": captured_at.isoformat(timespec="seconds"),
-                    "search_url": search_url,
-                    "screenshot_path": str(destination),
-                    "capture_selector": rect.selector,
-                    "capture_rect": {
-                        "x": rect.x,
-                        "y": rect.y,
-                        "width": rect.width,
-                        "height": rect.height,
-                    },
-                    "png_width": png_width,
-                    "png_height": png_height,
-                    "sha256": digest,
-                },
-            )
-
-        return CaptureResult(
+        metadata_path = destination.with_suffix(".json") if self.config.write_metadata else None
+        result = CaptureResult(
             keyword=keyword,
             domain=domain,
             query=query,
@@ -484,6 +467,8 @@ class Stage2Runner:
             sha256=digest,
             metadata_path=metadata_path,
         )
+        save_capture(result, png, overwrite=self.config.overwrite)
+        return result
 
     def _capture_rect_after_user_action(self, page: GoogleSearchPage) -> CaptureRect:
         while True:
@@ -496,50 +481,53 @@ class Stage2Runner:
                     state = page.page_state()
                 state = self._resolve_user_action(page, state)
                 if state == PageState.NETWORK_ERROR:
-                    raise Stage1Error("Google 검색 결과 페이지에 네트워크 오류가 있습니다.")
+                    raise CaptureError("Google 검색 결과 페이지에 네트워크 오류가 있습니다.")
                 if state not in {PageState.SEARCH_RESULTS, PageState.NO_RESULTS}:
-                    raise Stage1Error(f"예상하지 못한 페이지 상태: {state.value}")
+                    raise CaptureError(f"예상하지 못한 페이지 상태: {state.value}")
 
     def _resolve_user_action(self, page: GoogleSearchPage, state: PageState) -> PageState:
         while state in {PageState.CONSENT_REQUIRED, PageState.CAPTCHA_REQUIRED}:
             if self.config.headless:
-                raise Stage1Error(f"{state.value}: headless 모드에서는 직접 처리가 필요합니다.")
+                raise UserActionRequiredError(f"{state.value}: --headless 없이 실행해 Chrome에서 직접 처리하세요.")
             label = "Google 동의 화면" if state == PageState.CONSENT_REQUIRED else "Google CAPTCHA 화면"
+            self._checkpoint()
             self.control.prepare_user_action()
-            self._set_state(BatchState.USER_ACTION_REQUIRED, f"{label}을 Chrome에서 처리하세요.")
+            message = f"{label}을 Chrome에서 처리한 뒤 'Chrome 확인 완료'를 누르세요."
+
+            def pause_while_waiting() -> None:
+                if self.control.checkpoint(self._announce_pause) and self.control.user_action_pending:
+                    self._set_state(BatchState.USER_ACTION_REQUIRED, message)
+
+            self._set_state(BatchState.USER_ACTION_REQUIRED, message)
             self.callbacks.log(f"사용자 조치 필요: {label}")
             self.callbacks.user_action_required(state.value, label)
-            self.control.wait_for_user_action()
+            self.control.wait_for_user_action(pause_while_waiting)
             self._set_state(BatchState.RUNNING, "사용자 조치 후 상태를 다시 확인합니다.")
+            self._checkpoint()
             page.wait_document_ready()
             state = page.page_state()
         return state
 
+    def _announce_pause(self) -> None:
+        self._set_state(BatchState.PAUSED, "일시정지했습니다.")
+
     def _checkpoint(self) -> None:
-        if self.control.pause_requested and not self._pause_announced:
-            self._state_before_pause = self._current_state
-            self._pause_announced = True
-            self._set_state(BatchState.PAUSED, "일시정지 요청을 처리 중입니다.")
-        waited = self.control.checkpoint()
-        if waited and self._pause_announced:
-            resume_state = self._state_before_pause
-            if resume_state in {
-                BatchState.IDLE,
-                BatchState.PAUSED,
-                BatchState.USER_ACTION_REQUIRED,
-                BatchState.STOPPING,
-                BatchState.STOPPED,
-                BatchState.COMPLETED,
-                BatchState.FAILED,
-            }:
-                resume_state = BatchState.RUNNING
-            self._pause_announced = False
-            self._set_state(resume_state, "작업을 재개했습니다.")
+        previous = self._current_state
+        if previous in (BatchState.COMPLETED, BatchState.FAILED, BatchState.STOPPED):
+            return  # 종료용 Browser.close는 정지 또는 중단 요청으로 막지 않는다.
+        if self.control.checkpoint(self._announce_pause):
+            self._set_state(previous, "작업을 재개했습니다.")
 
     def _interruptible_sleep(self, seconds: float) -> None:
-        self.control.interruptible_sleep(seconds)
+        deadline = self.control.active_time() + seconds
+        while True:
+            self._checkpoint()
+            remaining = deadline - self.control.active_time()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.2, remaining))
 
-    def _emit_progress(self, summary: Stage2Summary) -> None:
+    def _emit_progress(self, summary: BatchSummary) -> None:
         self.callbacks.progress_changed(
             summary.completed,
             summary.total,
@@ -576,22 +564,20 @@ class Stage2Runner:
 
     def _close_browser(
         self,
-        session: ChromeSession | None,
-        cdp: CdpConnection | None,
         *,
         force: bool = False,
     ) -> None:
-        should_close = force or not self.config.keep_chrome_open
-        if cdp is not None:
-            if should_close and cdp.connected:
-                try:
-                    cdp.call("Browser.close", timeout=3.0)
-                except Exception:
-                    pass
-            cdp.close()
-
-        if session is None:
+        if self._browser is None:
             return
+        session, cdp, _ = self._browser
+        self._browser = None
+        should_close = force or not self.config.keep_chrome_open
+        if should_close and cdp.connected:
+            try:
+                cdp.call("Browser.close", timeout=3.0)
+            except Exception:
+                pass
+        cdp.close()
         if should_close:
             session.stop()
         else:

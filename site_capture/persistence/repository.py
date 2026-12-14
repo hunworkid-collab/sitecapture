@@ -16,7 +16,7 @@ from .models import (
     run_config_to_json,
     utc_now_text,
 )
-from .schema import JOBS_TABLE_SQL, SCHEMA_SQL, SCHEMA_VERSION
+from .schema import JOBS_TABLE_SQL, SCHEMA_STATEMENTS, SCHEMA_VERSION
 from .resume import cancel_unfinished_jobs, find_resumable_run_id
 from ..query import build_search_jobs
 
@@ -44,9 +44,32 @@ class JobRepository:
 
     def initialize(self) -> None:
         with self._db() as connection:
-            if self._needs_v2_migration(connection):
+            connection.execute("BEGIN IMMEDIATE")
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )}
+            if "app_meta" in tables:
+                version = connection.execute(
+                    "SELECT value FROM app_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if version and (not version[0].isdecimal() or int(version[0]) > SCHEMA_VERSION):
+                    raise sqlite3.DatabaseError("지원하지 않는 작업 이력 버전입니다.")
+            # 이전 버전이 테이블 이름을 변경한 직후 중단된 경우를 복구한다.
+            interrupted = "jobs_v1" in tables
+            if interrupted and "jobs" in tables:
+                if connection.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
+                    raise sqlite3.DatabaseError("jobs와 jobs_v1에 모두 기록이 있어 자동 병합할 수 없습니다.")
+                connection.execute("DROP TABLE jobs")
+            if interrupted:
+                connection.execute("ALTER TABLE jobs_v1 RENAME TO jobs")
+            migrate = interrupted or self._needs_v2_migration(connection)
+            if migrate:
                 self._migrate_to_v2(connection)
-            connection.executescript(SCHEMA_SQL)
+            for statement in SCHEMA_STATEMENTS:
+                connection.execute(statement)
+            if migrate:
+                for row in connection.execute("SELECT id FROM runs").fetchall():
+                    self._refresh_counts(connection, row[0])
             connection.execute(
                 "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)",
                 ("schema_version", str(SCHEMA_VERSION)),
@@ -63,14 +86,14 @@ class JobRepository:
             str(row[1])
             for row in connection.execute("PRAGMA table_info(jobs)")
         }
-        return "retryable" in columns or "next_attempt_at" in columns
+        return bool(columns & {"retryable", "next_attempt_at", "attempts"})
 
     @staticmethod
     def _migrate_to_v2(connection: sqlite3.Connection) -> None:
         connection.execute("DROP TABLE IF EXISTS events")
         connection.execute("DROP INDEX IF EXISTS idx_jobs_retry_due")
         connection.execute("ALTER TABLE jobs RENAME TO jobs_v1")
-        connection.executescript(JOBS_TABLE_SQL)
+        connection.execute(JOBS_TABLE_SQL)
         columns = (
             "id, run_id, sequence, keyword_index, keyword_original, keyword_normalized, domain, query, "
             "status, max_attempts, created_at, updated_at, screenshot_path, last_error_message"
@@ -78,9 +101,14 @@ class JobRepository:
         connection.execute(
             f"INSERT INTO jobs ({columns}) "
             "SELECT id, run_id, sequence, keyword_index, keyword_original, keyword_normalized, domain, query, "
-            "CASE WHEN status = 'retry_wait' THEN 'pending' ELSE status END, max_attempts, "
+            "CASE status WHEN 'retry_wait' THEN 'pending' WHEN 'skipped_existing' THEN 'cancelled' ELSE status END, max_attempts, "
             "created_at, updated_at, screenshot_path, last_error_message FROM jobs_v1"
         )
+        old, new = connection.execute(
+            "SELECT (SELECT COUNT(*) FROM jobs_v1), (SELECT COUNT(*) FROM jobs)"
+        ).fetchone()
+        if old != new:
+            raise sqlite3.IntegrityError("작업 이력 이전 건수가 일치하지 않습니다.")
         connection.execute("DROP TABLE jobs_v1")
 
     def create_run(self, config: RunConfig) -> str:
@@ -185,34 +213,47 @@ class JobRepository:
                     (status.value, now, message, run_id),
                 )
 
-    def mark_job_running(self, job_id: str) -> None:
+    def _set_job_status(
+        self, job_id: str, status: StoredJobStatus, *, path: str = "", error: str = ""
+    ) -> None:
         now = utc_now_text()
         with self._db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT run_id, status FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"작업을 찾을 수 없습니다: {job_id}")
             connection.execute(
-                "UPDATE jobs SET status = ?, updated_at = ?, last_error_message = '' WHERE id = ?",
-                (StoredJobStatus.RUNNING.value, now, job_id),
+                "UPDATE jobs SET status=?, updated_at=?, screenshot_path=?, last_error_message=? WHERE id=?",
+                (status.value, now, path, error, job_id),
             )
+            before = self._counts_for_status(StoredJobStatus(row["status"]))
+            after = self._counts_for_status(status)
+            if before != after:
+                delta = tuple(new - old for old, new in zip(before, after))
+                connection.execute(
+                    "UPDATE runs SET completed_jobs=completed_jobs+?, succeeded_jobs=succeeded_jobs+?, "
+                    "failed_jobs=failed_jobs+?, cancelled_jobs=cancelled_jobs+?, updated_at=? WHERE id=?",
+                    (*delta, now, row["run_id"]),
+                )
+
+    @staticmethod
+    def _counts_for_status(status: StoredJobStatus) -> tuple[int, int, int, int]:
+        success = int(status in (StoredJobStatus.SUCCESS, StoredJobStatus.NO_RESULTS_CAPTURED))
+        failed = int(status == StoredJobStatus.FAILED)
+        cancelled = int(status == StoredJobStatus.CANCELLED)
+        return success + failed + cancelled, success, failed, cancelled
+
+    def mark_job_running(self, job_id: str) -> None:
+        self._set_job_status(job_id, StoredJobStatus.RUNNING)
 
     def mark_job_success(self, job_id: str, result: CaptureResult) -> None:
-        run_id = self._run_id_for_job(job_id)
         status = StoredJobStatus.NO_RESULTS_CAPTURED if result.state == PageState.NO_RESULTS else StoredJobStatus.SUCCESS
-        now = utc_now_text()
-        with self._db() as connection:
-            connection.execute(
-                "UPDATE jobs SET status = ?, updated_at = ?, screenshot_path = ? WHERE id = ?",
-                (status.value, now, str(result.path), job_id),
-            )
-            self._refresh_counts(connection, run_id)
+        self._set_job_status(job_id, status, path=str(result.path))
 
     def mark_job_failed(self, job_id: str, error: Exception) -> None:
-        run_id = self._run_id_for_job(job_id)
-        now = utc_now_text()
-        with self._db() as connection:
-            connection.execute(
-                "UPDATE jobs SET status = ?, updated_at = ?, last_error_message = ? WHERE id = ?",
-                (StoredJobStatus.FAILED.value, now, str(error), job_id),
-            )
-            self._refresh_counts(connection, run_id)
+        self._set_job_status(job_id, StoredJobStatus.FAILED, error=str(error))
 
     def finish_run(self, run_id: str, *, stopped: bool = False) -> None:
         now = utc_now_text()
@@ -248,13 +289,6 @@ class JobRepository:
                     (final_status.value, now, now, message, run_id),
                 )
         return remaining
-
-    def _run_id_for_job(self, job_id: str) -> str:
-        with self._db() as connection:
-            row = connection.execute("SELECT run_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
-            raise KeyError(f"작업을 찾을 수 없습니다: {job_id}")
-        return str(row["run_id"])
 
     @staticmethod
     def _refresh_counts(connection: sqlite3.Connection, run_id: str) -> None:
@@ -300,23 +334,7 @@ class JobRepository:
         )
 
     def reset_job_pending(self, job_id: str) -> None:
-        now = utc_now_text()
-
-        with self._db() as connection:
-            connection.execute(
-                """
-                UPDATE jobs
-                SET
-                    status = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    StoredJobStatus.PENDING.value,
-                    now,
-                    job_id,
-                ),
-            )
+        self._set_job_status(job_id, StoredJobStatus.PENDING)
 
     def retry_failed_jobs(self, run_id: str) -> int:
         now = utc_now_text()

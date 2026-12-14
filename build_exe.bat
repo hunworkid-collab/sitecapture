@@ -17,5 +17,11 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+start "" /wait "%CD%\dist\SiteCapture\SiteCapture.exe" --check-install
+if errorlevel 1 (
+    echo 배포본 실행 또는 A2Z 글꼴 검증 실패
+    pause
+    exit /b 1
+)
 explorer "%CD%\dist\SiteCapture"
 endlocal

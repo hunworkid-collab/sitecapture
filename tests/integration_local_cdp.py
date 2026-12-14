@@ -6,20 +6,25 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from site_capture.capture import capture_png, validate_png  # noqa: E402
+from site_capture.capture import capture_png, sha256_hex, validate_png  # noqa: E402
 from site_capture.cdp import CdpConnection  # noqa: E402
 from site_capture.chrome import ChromeSession, locate_chrome  # noqa: E402
 from site_capture.google import GoogleSearchPage  # noqa: E402
-from site_capture.models import PageState  # noqa: E402
+from site_capture.execution import BatchControl  # noqa: E402
+from site_capture.models import PageState, RunConfig  # noqa: E402
+from site_capture.runner import BatchRunner  # noqa: E402
 
 
 def main() -> int:
@@ -59,10 +64,10 @@ def main() -> int:
       if (event.key !== "Enter") return;
       event.preventDefault();
       document.body.innerHTML = `
-        <form><textarea name="q" aria-label="search"></textarea></form>
+        <form><textarea name="q" aria-label="search">site:example.com 테스트키워드</textarea></form>
         <header style="height:120px">캡처에서 제외할 상단</header>
         <div id="search" style="margin-left:180px;width:760px;padding:20px;border:1px solid #ddd">
-          <a href="#"><h3>테스트 검색결과 1</h3></a><p>본문 내용입니다.</p>
+          <a href="#"><h3>테스트 검색결과 1 no internet 검색결과가 없습니다</h3></a><p>본문 내용입니다.</p>
           <a href="#"><h3>테스트 검색결과 2</h3></a><p>추가 본문 내용입니다.</p>
           <div style="height:900px">긴 본문 영역</div>
         </div>
@@ -81,6 +86,8 @@ def main() -> int:
         if state != PageState.SEARCH_RESULTS:
             raise AssertionError(f"검색결과 상태가 아닙니다: {state}")
 
+        if page.inspect_state()["query"] != "site:example.com 테스트키워드":
+            raise AssertionError("화면에 표시된 검색식을 읽지 못했습니다.")
         rect = page.stable_main_rect()
         if rect.y != 0:
             raise AssertionError(f"capture does not start at page top: {rect}")
@@ -89,6 +96,23 @@ def main() -> int:
         png = capture_png(cdp, rect)
         width, height = validate_png(png)
         output.write_bytes(png)
+
+        # 로컬 문서에서 Google URL과 탐색만 대체하고 나머지는 실제 Chrome으로 검증한다.
+        query = "site:example.com 테스트키워드"
+        url = "https://www.google.com/search?" + urlencode({"q": query})
+        inspect = page.inspect_state
+        config = RunConfig(
+            ("테스트키워드",), ("example.com",), temporary, temporary / "profile",
+            search_mode="direct-url", max_attempts=1,
+        )
+        runner = BatchRunner(config, BatchControl())
+        with patch.object(page, "search_direct_url"), patch.object(
+            page, "inspect_state", side_effect=lambda: inspect() | {"href": url}
+        ):
+            result = runner._execute_one(page, cdp, "테스트키워드", "example.com", query)
+        metadata = json.loads(result.path.with_suffix(".json").read_text(encoding="utf-8"))
+        if metadata["query"] != query or metadata["sha256"] != sha256_hex(result.path.read_bytes()):
+            raise AssertionError("저장된 이미지와 작업 정보가 일치하지 않습니다.")
 
         fallback_html = r'''<!doctype html>
 <html lang="ko">
@@ -116,7 +140,7 @@ def main() -> int:
         fallback_rect = page.stable_main_rect()
         if fallback_rect.y != 0:
             raise AssertionError(f"fallback capture does not start at page top: {fallback_rect}")
-        if fallback_rect.selector != "search-results-with-search-box":
+        if fallback_rect.selector != "result-card-fallback":
             raise AssertionError(f"fallback 선택자가 아닙니다: {fallback_rect.selector}")
         fallback_png = capture_png(cdp, fallback_rect)
         fallback_width, fallback_height = validate_png(fallback_png)

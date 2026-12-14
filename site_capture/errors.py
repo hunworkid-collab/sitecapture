@@ -1,16 +1,16 @@
-class Stage1Error(Exception):
+class CaptureError(Exception):
     pass
 
 
-class ChromeNotFoundError(Stage1Error):
+class ChromeNotFoundError(CaptureError):
     pass
 
 
-class ChromeLaunchError(Stage1Error):
+class ChromeLaunchError(CaptureError):
     pass
 
 
-class CdpError(Stage1Error):
+class CdpError(CaptureError):
     def __init__(
         self,
         message: str,
@@ -35,17 +35,17 @@ class BrowserRecoveryError(CdpError):
     pass
 
 
-class SearchBoxNotFoundError(Stage1Error):
+class SearchBoxNotFoundError(CaptureError):
     pass
 
 
-class CaptureAreaNotFoundError(Stage1Error):
+class CaptureAreaNotFoundError(CaptureError):
     pass
 
 
-class UserActionRequiredError(Stage1Error):
+class UserActionRequiredError(CaptureError):
     pass
 
 
-class RunCancelled(Stage1Error):
+class RunCancelled(CaptureError):
     pass
