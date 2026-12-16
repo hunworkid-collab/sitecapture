@@ -78,10 +78,16 @@ GUI는 작업의 성공·실패 상태와 CSV에 쓸 행을 같은 SQLite 트랜
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[build]"
-.\build_exe.bat
 ```
 
-[빌드 스크립트](../build_exe.bat)는 PyInstaller의 `--onedir` 방식으로 패키징한 뒤 `SiteCapture.exe --check-install`로 내장 A2Z 글꼴 로딩을 확인합니다. 배포할 때는 **`dist\SiteCapture` 폴더 전체**를 복사하거나 압축하세요. 대상 PC에도 Chrome 또는 Chromium이 필요합니다.
+[빌드 스크립트](../build_exe.bat)는 두 가지 배포 방식을 지원합니다. 원하는 방식의 명령 하나를 실행하세요.
+
+| 배포 방식 | PowerShell 명령 | 다른 PC에 복사할 항목 |
+|---|---|---|
+| 단일 EXE | `.\build_exe.bat --onefile` | `dist\SiteCapture.exe` 파일 하나 |
+| 폴더형 (기본값) | `.\build_exe.bat` | `dist\SiteCapture\` 폴더 전체 |
+
+두 방식 모두 PyInstaller로 Python을 포함해 패키징하고, 빌드 직후 `SiteCapture.exe --check-install`로 내장 글꼴을 확인합니다. 등록된 글꼴 이름은 환경에 따라 `A2Z` 또는 `A2Z 4`일 수 있습니다. 대상 PC에도 Chrome 또는 Chromium이 필요합니다.
 
 단위 테스트는 Python 표준 `unittest`로 실행합니다.
 

@@ -8,7 +8,10 @@ Site Capture는 여러 도메인에서 Google `site:` 검색을 반복하고, �
 
 Windows 10/11에서 Google Chrome 또는 Chromium을 설치하고 인터넷에 연결하세요. ChromeDriver는 필요하지 않습니다.
 
-**실행 파일을 받은 경우** 배포 폴더 전체를 압축 해제한 뒤 `SiteCapture.exe`를 실행하세요. EXE만 따로 옮기면 필요한 파일을 찾지 못할 수 있습니다. Python을 별도로 설치할 필요는 없습니다.
+**실행 파일을 받은 경우** Python을 별도로 설치할 필요가 없습니다. 받은 배포 형태에 따라 실행하세요.
+
+- **단일 EXE** — `SiteCapture.exe` 하나만 복사해 실행하세요.
+- **폴더형 배포본** — 폴더 전체를 복사하거나 압축 해제한 뒤 그 안의 `SiteCapture.exe`를 실행하세요. 함께 제공된 파일도 필요합니다.
 
 **소스 코드로 실행하는 경우** Python 3.11 이상을 설치하고 `run_gui.bat`이 있는 폴더에서 PowerShell을 열어 다음 명령을 실행하세요.
 
