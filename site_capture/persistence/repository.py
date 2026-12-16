@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -175,12 +176,13 @@ class JobRepository:
             raise KeyError(f"실행을 찾을 수 없습니다: {run_id}")
         return run_config_from_json(str(row["config_json"]))
 
-    def pending_jobs(self, run_id: str) -> list[StoredJob]:
+    def pending_jobs(self, run_id: str, *, include_failed: bool = False) -> list[StoredJob]:
         with self._db() as connection:
             rows = connection.execute(
                 "SELECT id, sequence, keyword_original, keyword_normalized, domain, query, status, max_attempts "
-                "FROM jobs WHERE run_id = ? AND status IN ('pending', 'running') ORDER BY sequence",
-                (run_id,),
+                "FROM jobs WHERE run_id = ? AND (status IN ('pending', 'running') "
+                "OR (? AND status = 'failed')) ORDER BY sequence",
+                (run_id, include_failed),
             ).fetchall()
         return [
             StoredJob(
@@ -214,13 +216,15 @@ class JobRepository:
                 )
 
     def _set_job_status(
-        self, job_id: str, status: StoredJobStatus, *, path: str = "", error: str = ""
-    ) -> None:
+        self, job_id: str, status: StoredJobStatus, *, path: str = "", error: str = "",
+        csv_row: dict[str, str | int] | None = None,
+    ) -> str | None:
         now = utc_now_text()
         with self._db() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT run_id, status FROM jobs WHERE id = ?", (job_id,)
+                "SELECT jobs.run_id, jobs.status, runs.output_root FROM jobs "
+                "JOIN runs ON runs.id = jobs.run_id WHERE jobs.id = ?", (job_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"작업을 찾을 수 없습니다: {job_id}")
@@ -237,6 +241,30 @@ class JobRepository:
                     "failed_jobs=failed_jobs+?, cancelled_jobs=cancelled_jobs+?, updated_at=? WHERE id=?",
                     (*delta, now, row["run_id"]),
                 )
+            if csv_row is not None:
+                record_id = new_id()
+                connection.execute(
+                    "INSERT INTO csv_outbox (id, output_root, row_json) VALUES (?, ?, ?)",
+                    (record_id, str(Path(row["output_root"]).absolute()), json.dumps(csv_row, ensure_ascii=False)),
+                )
+                return record_id
+        return None
+
+    def pending_csv_roots(self) -> list[Path]:
+        with self._db() as connection:
+            return [Path(row[0]) for row in connection.execute("SELECT DISTINCT output_root FROM csv_outbox")]
+
+    def pending_csv(self, output_root: Path) -> list[tuple[str, str]]:
+        with self._db() as connection:
+            rows = connection.execute(
+                "SELECT id, row_json FROM csv_outbox WHERE output_root = ? ORDER BY rowid",
+                (str(output_root.absolute()),),
+            )
+            return [(row["id"], row["row_json"]) for row in rows]
+
+    def confirm_csv(self, record_id: str) -> None:
+        with self._db() as connection:
+            connection.execute("DELETE FROM csv_outbox WHERE id = ?", (record_id,))
 
     @staticmethod
     def _counts_for_status(status: StoredJobStatus) -> tuple[int, int, int, int]:
@@ -248,12 +276,16 @@ class JobRepository:
     def mark_job_running(self, job_id: str) -> None:
         self._set_job_status(job_id, StoredJobStatus.RUNNING)
 
-    def mark_job_success(self, job_id: str, result: CaptureResult) -> None:
+    def mark_job_success(
+        self, job_id: str, result: CaptureResult, *, csv_row: dict[str, str | int] | None = None
+    ) -> str | None:
         status = StoredJobStatus.NO_RESULTS_CAPTURED if result.state == PageState.NO_RESULTS else StoredJobStatus.SUCCESS
-        self._set_job_status(job_id, status, path=str(result.path))
+        return self._set_job_status(job_id, status, path=str(result.path), csv_row=csv_row)
 
-    def mark_job_failed(self, job_id: str, error: Exception) -> None:
-        self._set_job_status(job_id, StoredJobStatus.FAILED, error=str(error))
+    def mark_job_failed(
+        self, job_id: str, error: Exception, *, csv_row: dict[str, str | int] | None = None
+    ) -> str | None:
+        return self._set_job_status(job_id, StoredJobStatus.FAILED, error=str(error), csv_row=csv_row)
 
     def finish_run(self, run_id: str, *, stopped: bool = False) -> None:
         now = utc_now_text()

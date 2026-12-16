@@ -94,7 +94,7 @@ class ExecutionView(QWidget):
         layout.addStretch(1)
         self.execution_scroll_area.setWidget(content)
         root.addWidget(self.execution_scroll_area)
-        self._recent_result_rows: list[tuple[int, str, str, JobStatus]] = []
+        self._recent_result_rows: list[JobUpdate] = []
         self._last_state = BatchState.IDLE.value
         self._connect_widgets()
         self._refresh_input_summary()
@@ -458,16 +458,16 @@ class ExecutionView(QWidget):
 
     def record_completed_job(self, update: JobUpdate) -> None:
         self._recent_result_rows = [
-            row for row in self._recent_result_rows if row[0] != update.index
+            row for row in self._recent_result_rows if row.index != update.index
         ]
-        self._recent_result_rows.append(
-            (update.index, update.keyword, update.domain, update.status)
-        )
+        self._recent_result_rows.append(update)
         self._recent_result_rows = self._recent_result_rows[-5:]
         rows = self._recent_result_rows
         self.recent_results_table.setRowCount(len(rows))
-        for row_index, (_, keyword, domain, status) in enumerate(reversed(rows)):
-            for column, value in enumerate((keyword, domain, self._job_text(status))):
+        for row_index, row in enumerate(reversed(rows)):
+            status = row.status
+            label = "결과 없음" if row.no_results_captured else self._job_text(status)
+            for column, value in enumerate((row.keyword, row.domain, label)):
                 item = QTableWidgetItem(value)
                 if column == 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)

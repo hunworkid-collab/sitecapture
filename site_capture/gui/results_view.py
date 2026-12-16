@@ -49,6 +49,11 @@ _SUCCESS_STATUS_KEYS: Final = frozenset(
 )
 _FAILED_STATUS_KEYS: Final = frozenset({"failed", "실패"})
 _ACTIVE_STATUS_KEYS: Final = frozenset({"pending", "running", "대기", "실행 중"})
+_FILTER_KEYS: Final = {
+    "success": _SUCCESS_STATUS_KEYS,
+    "failed": _FAILED_STATUS_KEYS,
+    "active": _ACTIVE_STATUS_KEYS,
+}
 
 
 def short_failure_reason(message: str) -> str:
@@ -98,6 +103,8 @@ class ResultsView(QWidget):
         self.search_filter_edit.textChanged.connect(self._apply_filters)
 
         self.job_table = QTableWidget(0, 7)
+        self._query_filter = ""
+        self._status_filter = ""
         self.job_table.setHorizontalHeaderLabels(
             ["번호", "키워드", "도메인", "검색식", "상태", "저장 파일", "메시지"]
         )
@@ -184,8 +191,10 @@ class ResultsView(QWidget):
         row = update.index - 1
         if row < 0 or row >= self.job_table.rowCount():
             return False
-        self._set_table_text(row, 4, _JOB_TEXT[update.status])
-        self._set_status_style(row, update.status.value)
+        key = "no_results_captured" if update.no_results_captured else update.status.value
+        label = _DB_STATUS_TEXT[key] if update.no_results_captured else _JOB_TEXT[update.status]
+        self._set_table_text(row, 4, label)
+        self._set_status_style(row, key)
         self._set_saved_file_cell(row, update.path)
         message = (
             short_failure_reason(update.message)
@@ -197,9 +206,9 @@ class ResultsView(QWidget):
         if message_item is not None:
             message_item.setToolTip(update.message)
         self._set_failure_row_style(row, update.status is JobStatus.FAILED)
-        self._apply_filters()
+        self._apply_row_filter(row)
         sequence_item = self.job_table.item(row, 0)
-        if sequence_item is not None:
+        if sequence_item is not None and not self.job_table.isRowHidden(row):
             self.job_table.scrollToItem(sequence_item)
         if update.status in {
             JobStatus.SUCCESS,
@@ -274,37 +283,24 @@ class ResultsView(QWidget):
             item.setForeground(QColor("#64748B"))
 
     def _apply_filters(self) -> None:
-        status_filter = str(self.status_filter_combo.currentData() or "")
-        query = self.search_filter_edit.text().strip().lower()
+        self._status_filter = self.status_filter_combo.currentData()
+        self._query_filter = self.search_filter_edit.text().strip().lower()
         for row in range(self.job_table.rowCount()):
-            keyword = (self.job_table.item(row, 1).text() if self.job_table.item(row, 1) else "").lower()
-            domain = (self.job_table.item(row, 2).text() if self.job_table.item(row, 2) else "").lower()
-            status_item = self.job_table.item(row, 4)
-            status_key = (
-                str(status_item.data(Qt.ItemDataRole.UserRole) or "")
-                if status_item is not None
-                else ""
+            self._apply_row_filter(row)
+
+    def _apply_row_filter(self, row: int) -> None:
+        query = self._query_filter
+        matches = not query or any(
+            item is not None and query in item.text().lower()
+            for item in (self.job_table.item(row, 1), self.job_table.item(row, 2))
+        )
+        if matches and self._status_filter:
+            status = self.job_table.item(row, 4)
+            allowed = _FILTER_KEYS[self._status_filter]
+            matches = status is not None and (
+                status.data(Qt.ItemDataRole.UserRole) in allowed or status.text() in allowed
             )
-            status_text = status_item.text() if status_item is not None else ""
-            matches_query = not query or query in keyword or query in domain
-            if status_filter == "success":
-                matches_status = (
-                    status_key in _SUCCESS_STATUS_KEYS
-                    or status_text in _SUCCESS_STATUS_KEYS
-                )
-            elif status_filter == "failed":
-                matches_status = (
-                    status_key in _FAILED_STATUS_KEYS
-                    or status_text in _FAILED_STATUS_KEYS
-                )
-            elif status_filter == "active":
-                matches_status = (
-                    status_key in _ACTIVE_STATUS_KEYS
-                    or status_text in _ACTIVE_STATUS_KEYS
-                )
-            else:
-                matches_status = True
-            self.job_table.setRowHidden(row, not (matches_query and matches_status))
+        self.job_table.setRowHidden(row, not matches)
 
     def _set_failure_row_style(self, row: int, failed: bool) -> None:
         background = QBrush(QColor("#ffe8e8")) if failed else QBrush()

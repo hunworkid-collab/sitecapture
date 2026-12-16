@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from .errors import RunCancelled
-from .models import CaptureResult
+from .models import CaptureResult, PageState
 
 
 class BatchState(str, Enum):
@@ -42,6 +42,10 @@ class JobUpdate:
     message: str = ""
     path: Path | None = None
     page_state: str = ""
+
+    @property
+    def no_results_captured(self) -> bool:
+        return self.status == JobStatus.SUCCESS and self.page_state == PageState.NO_RESULTS.value
 
 
 @dataclass(slots=True)

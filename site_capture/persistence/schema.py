@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Final
 
 
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 JOBS_TABLE_SQL: Final = (
     "CREATE TABLE IF NOT EXISTS jobs ("
     "id TEXT PRIMARY KEY, run_id TEXT NOT NULL, sequence INTEGER NOT NULL CHECK (sequence >= 1), "
@@ -29,6 +29,8 @@ SCHEMA_STATEMENTS: Final = (
     "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, "
     "last_message TEXT NOT NULL DEFAULT ''); ",
     JOBS_TABLE_SQL,
+    "CREATE TABLE IF NOT EXISTS csv_outbox ("
+    "id TEXT PRIMARY KEY, output_root TEXT NOT NULL, row_json TEXT NOT NULL); ",
     "CREATE INDEX IF NOT EXISTS idx_runs_status_updated ON runs(status, updated_at DESC); ",
     "CREATE INDEX IF NOT EXISTS idx_jobs_run_status_sequence ON jobs(run_id, status, sequence);"
 )

@@ -307,6 +307,119 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(metadata["sha256"], sha256_hex(self.path.read_bytes()))
         self.assertEqual(metadata["query"], self.query)
 
+    def test_overwrite_keeps_distinct_evidence_for_collisions(self) -> None:
+        for metadata in (True, False):
+            with self.subTest(metadata=metadata):
+                config = replace(
+                    self.config, output_root=self.root / str(metadata), overwrite=True,
+                    write_metadata=metadata, keywords=("a/b", "a:b", "a_b", "A_B"),
+                )
+                runner = BatchRunner(config, BatchControl())
+                page = Mock()
+                page.wait_for_terminal_state.return_value = PageState.SEARCH_RESULTS
+                page.stable_main_rect.return_value = self.result.rect
+                page.verified_result.side_effect = lambda query: (
+                    PageState.SEARCH_RESULTS, "https://www.google.com/search?" + urlencode({"q": query})
+                )
+                images = [keyword.encode() for keyword in config.keywords]
+                with patch.object(runner, "_open_browser", return_value=(Mock(), Mock(), page)), patch(
+                    "site_capture.runner.capture_png", side_effect=images
+                ), patch("site_capture.runner.validate_png", return_value=(400, 100)):
+                    summary = runner.run()
+                self.assertEqual(summary.succeeded, 4)
+                self.assertEqual(len({str(r.path).casefold() for r in summary.results}), 4)
+                for result in summary.results:
+                    self.assertEqual(result.path.read_bytes(), result.keyword.encode())
+                    if metadata:
+                        self.assertEqual(json.loads(result.metadata_path.read_bytes())["keyword"], result.keyword)
+                with patch("site_capture.runner.capture_png", return_value=b"new"), patch(
+                    "site_capture.runner.validate_png", return_value=(400, 100)
+                ):
+                    other = BatchRunner(config, BatchControl())
+                    repeated = other._execute_one(page, Mock(), "a:b", "example.com", "site:example.com a:b")
+                    exact = other._execute_one(page, Mock(), "a/b", "example.com", 'site:example.com "a/b"')
+                self.assertEqual(repeated.path, summary.results[1].path)
+                self.assertNotEqual(exact.path, summary.results[0].path)
+                self.assertEqual(summary.results[0].path.read_bytes(), b"a/b")
+
+    def test_late_challenge_rechecks_rect_and_discards_unverified_image(self) -> None:
+        normal = dict(state="search_results", query=self.query, href=self.url)
+        for after, state in [(False, "captcha_required"), (True, "consent_required")]:
+            with self.subTest(after=after):
+                page = GoogleSearchPage(
+                    Mock(), viewport_width=900, viewport_height=700, timeout_seconds=1,
+                    stabilization_interval_seconds=0.01, stabilization_required_count=2,
+                )
+                prompt = Mock(side_effect=lambda *_: self.control.confirm_user_action())
+                self.runner.callbacks = RunnerCallbacks(user_action_required=prompt)
+                challenge = dict(state=state, href="https://www.google.com/sorry/")
+                snapshots = ([normal] if after else []) + [challenge, normal, normal, normal]
+                with patch.object(page, "search_direct_url") as navigate, patch.object(
+                    page, "wait_for_terminal_state", return_value=PageState.SEARCH_RESULTS
+                ), patch.object(page, "wait_document_ready"), patch.object(
+                    page, "stable_main_rect", side_effect=[self.result.rect, replace(self.result.rect, height=200)]
+                ) as measure, patch.object(page, "inspect_state", side_effect=snapshots), patch(
+                    "site_capture.runner.capture_png", side_effect=[b"discard", b"valid"] if after else [b"valid"]
+                ), patch("site_capture.runner.validate_png", return_value=(400, 200)), patch.object(
+                    self.runner, "_reset_page_for_retry"
+                ) as reset:
+                    result = self.runner._execute_one_with_retry(page, Mock(), "one", "example.com", self.query)
+                self.assertEqual(prompt.call_args.args[0], state)
+                self.assertEqual(measure.call_count, 2)
+                self.assertEqual(result.rect.height, 200)
+                self.assertEqual(result.path.read_bytes(), b"valid")
+                navigate.assert_called_once()
+                reset.assert_not_called()
+
+    def test_retry_preserves_failure_until_browser_starts_and_counts_it_once(self) -> None:
+        repo = JobRepository(self.root / "jobs.db")
+        run = repo.create_run(self.config)
+        job = repo.pending_jobs(run)[0]
+        repo.mark_job_failed(job.id, ValueError("original"))
+        runner = BatchRunner(
+            self.config, self.control, repository=repo, run_id=run, selected_job_ids=repo.failed_job_ids(run)
+        )
+        with patch.object(runner, "_open_browser", side_effect=CaptureError("startup")), self.assertRaises(CaptureError):
+            runner.run()
+        self.assertEqual(repo.job_display_rows(run)[0], (1, "failed", "", "original"))
+        with patch.object(runner, "_open_browser", return_value=(Mock(), Mock(), Mock())), patch.object(
+            runner, "_execute_one_with_retry", return_value=self.result
+        ) as execute:
+            summary = runner.run()
+        execute.assert_called_once()
+        self.assertEqual((summary.succeeded, summary.failed, summary.completed, summary.remaining), (1, 0, 1, 1))
+        self.assertEqual(repo.run_counts(run), (2, 1, 1, 0))
+        self.assertEqual(repo.pending_csv_roots(), [])
+
+    def test_interruption_between_db_commit_and_csv_ack_recovers_once(self) -> None:
+        for failure in (False, True):
+            for after_write in (False, True):
+                with self.subTest(failure=failure, after_write=after_write):
+                    root = self.root / f"{failure}-{after_write}"
+                    config = replace(self.config, keywords=("one",), output_root=root)
+                    repo = JobRepository(root / "jobs.db")
+                    run = repo.create_run(config)
+                    runner = BatchRunner(config, BatchControl(), repository=repo, run_id=run)
+                    target = repo if after_write else ResultManifest
+                    method = "confirm_csv" if after_write else "append_row"
+                    with patch.object(runner, "_open_browser", return_value=(Mock(), Mock(), Mock())), patch.object(
+                        runner, "_execute_one_with_retry", return_value=self.result,
+                        side_effect=CaptureError("failure") if failure else None,
+                    ), patch.object(target, method, side_effect=SystemExit(73)), self.assertRaises(SystemExit):
+                        runner.run()
+                    reopened = JobRepository(repo.db_path)
+                    reopened.recover_interrupted_runs()
+                    self.assertIsNone(reopened.latest_resumable_run_id())
+                    self.assertEqual(len(reopened.pending_csv(root)), 1)
+                    report = ResultManifest(root).retry_pending(reopened)
+                    self.assertEqual(report.failed, 0)
+                    self.assertEqual((report.recovered, report.duplicates), (0, 1) if after_write else (1, 0))
+                    self.assertEqual(reopened.pending_csv_roots(), [])
+                    self.assertEqual(ResultManifest(root).retry_pending(reopened).recovered, 0)
+                    with next(root.glob("*/results.csv")).open(encoding="utf-8-sig", newline="") as file:
+                        rows = list(csv.DictReader(file))
+                    self.assertEqual([row["status"] for row in rows], ["failed" if failure else "success"])
+
     def test_json_write_failure_does_not_leave_png(self) -> None:
         with patch("site_capture.capture.atomic_write_json", side_effect=OSError), self.assertRaises(OSError):
             save_capture(self.result, b"new", overwrite=False)
@@ -418,6 +531,29 @@ with patch("site_capture.capture.os.replace", side_effect=exit_during_replace):
         self.assertEqual(connection.execute("SELECT COUNT(*) FROM jobs WHERE retryable IS NULL").fetchone()[0], 2)
         connection.close()
         self.assertEqual(len(JobRepository(db).pending_jobs(run_id)), 2)
+
+    def test_v2_upgrade_and_outbox_failure_roll_back_job_and_counts_together(self) -> None:
+        db = self.root / "jobs.db"
+        repo = JobRepository(db)
+        run = repo.create_run(self.config)
+        job = repo.pending_jobs(run)[0]
+        repo.mark_job_running(job.id)
+        with sqlite3.connect(db) as connection:
+            connection.execute("DROP TABLE csv_outbox")
+            connection.execute("UPDATE app_meta SET value = '2' WHERE key = 'schema_version'")
+        connection.close()
+        repo = JobRepository(db)
+        self.assertEqual(repo.pending_csv_roots(), [])
+        with sqlite3.connect(db) as connection:
+            connection.execute(
+                "CREATE TRIGGER reject_csv BEFORE INSERT ON csv_outbox "
+                "BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;"
+            )
+        connection.close()
+        with self.assertRaises(sqlite3.IntegrityError):
+            repo.mark_job_success(job.id, self.result, csv_row={"sequence": 1})
+        self.assertEqual(repo.job_display_rows(run)[0][1], "running")
+        self.assertEqual(repo.run_counts(run), (2, 0, 0, 0))
 
     def test_previous_partial_migration_recovers_rows(self) -> None:
         db = self.root / "jobs.db"

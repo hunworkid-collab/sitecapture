@@ -35,11 +35,11 @@ class PersistenceSchemaTests(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type = 'index'"
             )
         }
-        self.assertEqual(tables, {"app_meta", "runs", "jobs"})
+        self.assertEqual(tables, {"app_meta", "runs", "jobs", "csv_outbox"})
         self.assertIn("idx_runs_status_updated", indexes)
         self.assertIn("idx_jobs_run_status_sequence", indexes)
         self.assertNotIn("idx_jobs_retry_due", indexes)
-        self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertEqual(SCHEMA_VERSION, 3)
         self.assertFalse(
             {"attempts", "captured_at", "sha256", "last_error_type"}
             & {row[1] for row in connection.execute("PRAGMA table_info(jobs)")}
@@ -176,7 +176,7 @@ class PersistenceModelTests(unittest.TestCase):
         )
         restored = run_config_from_json(run_config_to_json(config))
         self.assertEqual(restored, config)
-        self.assertIn('"schema_version": 2', run_config_to_json(config))
+        self.assertIn('"schema_version": 3', run_config_to_json(config))
 
     def test_build_search_jobs_normalizes_and_orders_keyword_domain_pairs(self) -> None:
         config = RunConfig(
