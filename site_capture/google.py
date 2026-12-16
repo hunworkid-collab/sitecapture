@@ -20,7 +20,7 @@ from .models import CaptureRect, PageState
 
 
 _RESULT_HOSTS = {"www.google.com", "google.com", "www.google.co.kr", "google.co.kr"}
-_TRACKING_PARAMS = {"ei", "ved", "sxsrf", "gclid", "dclid", "fbclid"}
+_TRACKING_PARAMS = {"ei", "ved", "sxsrf", "sca_esv", "sca_upv", "gclid", "dclid", "fbclid"}
 
 
 def search_url_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...], str]:
