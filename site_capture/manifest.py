@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,6 +13,7 @@ from PySide6.QtCore import QLockFile
 
 from .capture import atomic_write_json
 from .models import CaptureResult, PageState
+from .persistence import JobRepository
 
 
 @dataclass(slots=True)
@@ -59,28 +62,37 @@ class ResultManifest:
         query: str,
         result: CaptureResult,
     ) -> Path:
+        row = self.success_row(sequence=sequence, keyword=keyword, domain=domain, query=query, result=result)
+        return self.append_row(row)
+
+    def success_row(
+        self,
+        *,
+        sequence: int,
+        keyword: str,
+        domain: str,
+        query: str,
+        result: CaptureResult,
+    ) -> dict[str, str | int]:
         recorded_at = self._parse_datetime(result.captured_at)
         status = "no_results_captured" if result.state == PageState.NO_RESULTS else "success"
-        return self._append(
-            recorded_at,
-            {
-                "recorded_at": recorded_at.isoformat(timespec="seconds"),
-                "sequence": sequence,
-                "keyword": keyword,
-                "domain": domain,
-                "query": query,
-                "status": status,
-                "page_state": result.state.value,
-                "search_url": result.search_url,
-                "screenshot_path": str(result.path),
-                "png_width": result.png_width,
-                "png_height": result.png_height,
-                "capture_selector": result.rect.selector,
-                "sha256": result.sha256,
-                "error_type": "",
-                "error_message": "",
-            },
-        )
+        return {
+            "recorded_at": recorded_at.isoformat(timespec="seconds"),
+            "sequence": sequence,
+            "keyword": keyword,
+            "domain": domain,
+            "query": query,
+            "status": status,
+            "page_state": result.state.value,
+            "search_url": result.search_url,
+            "screenshot_path": str(result.path),
+            "png_width": result.png_width,
+            "png_height": result.png_height,
+            "capture_selector": result.rect.selector,
+            "sha256": result.sha256,
+            "error_type": "",
+            "error_message": "",
+        }
 
     def append_failure(
         self,
@@ -91,34 +103,44 @@ class ResultManifest:
         query: str,
         error: Exception,
     ) -> Path:
-        recorded_at = datetime.now().astimezone()
-        return self._append(
-            recorded_at,
-            {
-                "recorded_at": recorded_at.isoformat(timespec="seconds"),
-                "sequence": sequence,
-                "keyword": keyword,
-                "domain": domain,
-                "query": query,
-                "status": "failed",
-                "page_state": "",
-                "search_url": "",
-                "screenshot_path": "",
-                "png_width": "",
-                "png_height": "",
-                "capture_selector": "",
-                "sha256": "",
-                "error_type": type(error).__name__,
-                "error_message": str(error),
-            },
-        )
+        row = self.failure_row(sequence=sequence, keyword=keyword, domain=domain, query=query, error=error)
+        return self.append_row(row)
 
-    def _append(self, recorded_at: datetime, row: dict[str, str | int]) -> Path:
-        csv_path = self.output_root / recorded_at.strftime("%Y-%m-%d") / "results.csv"
+    def failure_row(
+        self,
+        *,
+        sequence: int,
+        keyword: str,
+        domain: str,
+        query: str,
+        error: Exception,
+    ) -> dict[str, str | int]:
+        recorded_at = datetime.now().astimezone()
+        return {
+            "recorded_at": recorded_at.isoformat(timespec="seconds"),
+            "sequence": sequence,
+            "keyword": keyword,
+            "domain": domain,
+            "query": query,
+            "status": "failed",
+            "page_state": "",
+            "search_url": "",
+            "screenshot_path": "",
+            "png_width": "",
+            "png_height": "",
+            "capture_selector": "",
+            "sha256": "",
+            "error_type": type(error).__name__,
+            "error_message": str(error),
+        }
+
+    def append_row(self, row: dict[str, str | int], record_id: str | None = None) -> Path:
+        day = str(row["recorded_at"])[:10]
+        csv_path = self.output_root / day / "results.csv"
         try:
             self._write_row(csv_path, row)
         except OSError as exc:
-            pending = csv_path.parent / ".csv-pending" / f"{recorded_at:%H%M%S%f}-{uuid.uuid4().hex}.json"
+            pending = csv_path.parent / ".csv-pending" / f"{record_id or uuid.uuid4().hex}.json"
             try:
                 atomic_write_json(pending, row)
             except OSError as backup_error:
@@ -138,14 +160,35 @@ class ResultManifest:
 
     def _append_row(self, path: Path, row: dict[str, str | int]) -> None:
         new = not path.exists() or path.stat().st_size == 0
+        needs_newline = False
+        if not new:
+            with path.open("rb") as existing:
+                existing.seek(-1, os.SEEK_END)
+                needs_newline = existing.read(1) not in (b"\n", b"\r")
         with path.open("a", encoding="utf-8-sig" if new else "utf-8", newline="") as file:
             writer = csv.DictWriter(file, fieldnames=self.FIELDNAMES)
             if new:
                 writer.writeheader()
+            elif needs_newline:
+                file.write("\r\n")
             writer.writerow(row)
+            file.flush()
+            os.fsync(file.fileno())
 
-    def retry_pending(self) -> CsvRecovery:
+    def retry_pending(self, repository: JobRepository | None = None) -> CsvRecovery:
         report = CsvRecovery()
+        queued: dict[Path, str] = {}
+        if repository is not None:
+            for record_id, payload in repository.pending_csv(self.output_root):
+                try:
+                    row = json.loads(payload)
+                    day = datetime.fromisoformat(row["recorded_at"]).date().isoformat()
+                    source = self.output_root / day / ".csv-pending" / f"{record_id}.json"
+                    if not source.exists():
+                        atomic_write_json(source, row)
+                    queued[source] = record_id
+                except (OSError, KeyError, TypeError, ValueError) as exc:
+                    report.errors.append(f"CSV 대기 기록 {record_id}: {exc}")
         for directory in sorted(self.output_root.glob("????-??-??/.csv-pending")):
             try:
                 pending = sorted(source for source in directory.iterdir() if source.suffix == ".json")
@@ -169,6 +212,8 @@ class ResultManifest:
 
                 for source in pending:
                     try:
+                        if not source.exists():
+                            continue
                         row = json.loads(source.read_text(encoding="utf-8"))
                         if (
                             not isinstance(row, dict) or set(row) != set(self.FIELDNAMES)
@@ -180,8 +225,10 @@ class ResultManifest:
                         if not duplicate:
                             self._append_row(path, row)
                             existing.add(key)
+                        if repository is not None and source in queued:
+                            repository.confirm_csv(queued[source])
                         source.unlink()
-                    except (OSError, ValueError, csv.Error, RecursionError) as exc:
+                    except (OSError, ValueError, csv.Error, RecursionError, sqlite3.Error) as exc:
                         report.errors.append(f"{source}: {exc}")
                     else:
                         if duplicate:

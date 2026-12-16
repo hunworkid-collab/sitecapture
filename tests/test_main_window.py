@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,8 +11,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QToolButton
 from site_capture.execution import BatchControl, BatchState, JobStatus, JobUpdate
 from site_capture.gui.execution_view import ExecutionView
 from site_capture.gui.main_window import MainWindow
-from site_capture.manifest import CsvRecovery
-from site_capture.models import RunConfig
+from site_capture.manifest import CsvRecovery, ResultManifest
+from site_capture.models import PageState, RunConfig
 from site_capture.persistence import JobRepository
 
 
@@ -111,6 +112,68 @@ class MainWindowTests(unittest.TestCase):
                 start.assert_not_called()
 
     @patch("site_capture.gui.main_window.QTimer.singleShot")
+    def test_invalid_saved_keyword_offers_preservation_without_start(self, _: object) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = JobRepository(root / "jobs.db")
+            run = repo.create_run(RunConfig(("one", "two"), ("example.com",), root, root))
+            with sqlite3.connect(repo.db_path) as db:
+                db.execute("UPDATE runs SET config_json = replace(config_json, ?, ?)", ("one", r'\"\"'))
+            db.close()
+            window = MainWindow()
+            self.addCleanup(window.close)
+            with patch.object(window, "_database", return_value=repo), patch.object(
+                window, "_ask_resume_action", return_value=QMessageBox.ButtonRole.RejectRole
+            ) as ask, patch.object(window, "_start") as start:
+                window._check_resume_job()
+            self.assertFalse(ask.call_args.kwargs["can_resume"])
+            self.assertIn("따옴표", ask.call_args.args[0])
+            start.assert_not_called()
+            self.assertEqual(repo.pending_job_count(run), 2)
+
+    @patch("site_capture.gui.main_window.QTimer.singleShot")
+    def test_retry_invalid_directory_keeps_error_and_status(self, _: object) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = JobRepository(root / "jobs.db")
+            output = root / "out"
+            output.touch()
+            run = repo.create_run(RunConfig(("one",), ("example.com",), output, root))
+            repo.mark_job_failed(repo.pending_jobs(run)[0].id, ValueError("original"))
+            repo.finalize_run(run, "done")
+            window = MainWindow()
+            self.addCleanup(window.close)
+            window._current_run_id = run
+            with patch.object(window, "_database", return_value=repo), patch(
+                "site_capture.gui.main_window.show_validation_message"
+            ) as warning:
+                window._retry_failed_jobs()
+            warning.assert_called_once()
+            self.assertIsNone(window._thread)
+            self.assertEqual(repo.job_display_rows(run), [(1, "failed", "", "original")])
+            self.assertIsNone(repo.latest_resumable_run_id())
+
+    @patch("site_capture.gui.main_window.QTimer.singleShot")
+    def test_live_empty_result_is_success_and_only_filters_changed_row(self, _: object) -> None:
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window._prepare_job_table(RunConfig(("one", "two"), ("example.com",), Path("."), Path(".")))
+        view = window.results_view
+        view.status_filter_combo.setCurrentIndex(view.status_filter_combo.findData("success"))
+        view.search_filter_edit.setText("one")
+        self.assertTrue(view.job_table.isRowHidden(0))
+        with patch.object(view, "_apply_row_filter", wraps=view._apply_row_filter) as filtered:
+            window._on_job_changed(JobUpdate(
+                1, 2, "one", "example.com", "site:example.com one", JobStatus.SUCCESS,
+                page_state=PageState.NO_RESULTS.value,
+            ))
+        filtered.assert_called_once_with(0)
+        self.assertFalse(view.job_table.isRowHidden(0))
+        self.assertTrue(view.job_table.isRowHidden(1))
+        self.assertEqual(view.job_table.item(0, 4).text(), "결과 없음")
+        self.assertEqual(window.execution_view.recent_results_table.item(0, 2).text(), "결과 없음")
+
+    @patch("site_capture.gui.main_window.QTimer.singleShot")
     def test_late_waiting_state_cannot_override_stop(self, _: object) -> None:
         window = MainWindow()
         self.addCleanup(window.close)
@@ -161,10 +224,35 @@ class CsvRecoveryTests(unittest.TestCase):
         cls.application = QApplication.instance() or QApplication([])
 
     @patch("site_capture.gui.main_window.QTimer.singleShot")
+    def test_startup_recovers_last_completed_job_without_resume_prompt(self, _timer: object) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = JobRepository(root / "jobs.db")
+            run_id = repo.create_run(RunConfig(("one",), ("example.com",), root, root))
+            job = repo.pending_jobs(run_id)[0]
+            error = ValueError("test")
+            row = ResultManifest(root).failure_row(
+                sequence=1, keyword="one", domain=job.domain, query=job.query, error=error
+            )
+            repo.mark_job_failed(job.id, error, csv_row=row)
+            window = MainWindow()
+            self.addCleanup(window.close)
+            with patch.object(window, "_database", return_value=repo), patch.object(
+                window, "_ask_resume_action"
+            ) as prompt:
+                window._check_resume_job()
+                window._check_resume_job()
+            prompt.assert_not_called()
+            self.assertEqual(repo.pending_csv_roots(), [])
+            path = next(root.glob("*/results.csv"))
+            self.assertEqual(len(path.read_text(encoding="utf-8-sig").splitlines()), 2)
+
+    @patch("site_capture.gui.main_window.QTimer.singleShot")
     def test_csv_warning_and_recovery_action(self, _timer: object) -> None:
         from site_capture.execution import BatchSummary
 
         window = MainWindow()
+        self.enterContext(patch.object(window, "_database"))
         self.addCleanup(window.close)
         with patch("site_capture.gui.main_window.QMessageBox.warning") as warning:
             window._on_worker_finished(BatchSummary(total=1, completed=1, succeeded=1, csv_failures=1))

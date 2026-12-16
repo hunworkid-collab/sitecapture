@@ -19,6 +19,7 @@ from PySide6.QtGui import QImage
 from .cdp import CdpConnection
 from .errors import CdpError, CaptureError
 from .models import CaptureRect, CaptureResult
+from .paths import metadata_matches
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _TRANSACTION_SUFFIX = ".capture-txn"
@@ -181,6 +182,10 @@ def save_capture(result: CaptureResult, png: bytes, *, overwrite: bool) -> None:
                 raise FileExistsError(f"기존 작업 정보와 충돌합니다: {metadata}")
             atomic_write_bytes(path, png)
         else:
+            if metadata.exists() and not metadata_matches(
+                metadata, result.keyword, result.domain, result.query
+            ):
+                raise FileExistsError(f"다른 작업의 정보와 충돌합니다: {metadata}")
             _save_capture_pair(result, png)
     finally:
         lock.unlock()

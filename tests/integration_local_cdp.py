@@ -21,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from site_capture.capture import capture_png, sha256_hex, validate_png  # noqa: E402
 from site_capture.cdp import CdpConnection  # noqa: E402
 from site_capture.chrome import ChromeSession, locate_chrome  # noqa: E402
-from site_capture.google import GoogleSearchPage  # noqa: E402
+from site_capture.google import GoogleSearchPage, _STATE_SCRIPT  # noqa: E402
 from site_capture.execution import BatchControl  # noqa: E402
 from site_capture.models import PageState, RunConfig  # noqa: E402
 from site_capture.runner import BatchRunner  # noqa: E402
@@ -113,6 +113,24 @@ def main() -> int:
         metadata = json.loads(result.path.with_suffix(".json").read_text(encoding="utf-8"))
         if metadata["query"] != query or metadata["sha256"] != sha256_hex(result.path.read_bytes()):
             raise AssertionError("저장된 이미지와 작업 정보가 일치하지 않습니다.")
+
+        # 로컬 문서에서 location만 검색 URL로 대체하고 실제 DOM 판정과 PNG 저장을 검사한다.
+        local_state = f"((location) => {_STATE_SCRIPT})(new URL({json.dumps(url)}))"
+        with patch.object(page, "search_direct_url"), patch("site_capture.google._STATE_SCRIPT", local_state):
+            for body, expected in (
+                ("", PageState.SEARCH_RESULTS),
+                ("검색결과가 없습니다", PageState.NO_RESULTS),
+            ):
+                html = (
+                    f'<!doctype html><input name="q" value="{query}">'
+                    f'<main style="height:550px">{body}</main>'
+                )
+                cdp.call("Page.setDocumentContent", {"frameId": frame_id, "html": html})
+                result = runner._execute_one(page, cdp, "테스트키워드", "example.com", query)
+                if result.state != expected or not result.path.is_file():
+                    raise AssertionError(f"빈 본문 또는 결과 없음 캡처 실패: {result}")
+                validate_png(result.path.read_bytes())
+                print(f"{body or '빈 본문'} 캡처 성공 ({result.state.value})")
 
         fallback_html = r'''<!doctype html>
 <html lang="ko">

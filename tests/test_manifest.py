@@ -123,6 +123,23 @@ class ResultManifestTests(unittest.TestCase):
             subsequent = ResultManifest(root).retry_pending()
             self.assertEqual((subsequent.recovered, subsequent.duplicates, subsequent.failed), (1, 0, 3))
 
+    def test_append_and_recovery_preserve_last_record_without_newline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = ResultManifest(Path(directory))
+            args = dict(keyword="one", domain="example.com", query="site:example.com one", result=self._result())
+            path = manifest.append_success(sequence=1, **args)
+            path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
+            manifest.append_success(sequence=2, **args)
+            path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
+            with patch.object(manifest, "_write_row", side_effect=PermissionError), self.assertRaises(OSError):
+                manifest.append_success(sequence=3, **args)
+            report = manifest.retry_pending()
+            self.assertEqual((report.recovered, report.failed), (1, 0))
+            with path.open(encoding="utf-8-sig", newline="") as file:
+                rows = list(csv.reader(file))
+            self.assertEqual([len(row) for row in rows], [len(manifest.FIELDNAMES)] * 4)
+            self.assertEqual([row[1] for row in rows[1:]], ["1", "2", "3"])
+
     def _config(self, directory: str) -> RunConfig:
         root = Path(directory)
         return RunConfig(

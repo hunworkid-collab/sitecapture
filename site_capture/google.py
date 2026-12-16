@@ -20,7 +20,7 @@ from .models import CaptureRect, PageState
 
 
 _RESULT_HOSTS = {"www.google.com", "google.com", "www.google.co.kr", "google.co.kr"}
-_TRACKING_PARAMS = {"ei", "ved", "sxsrf", "gclid", "dclid", "fbclid"}
+_TRACKING_PARAMS = {"ei", "ved", "sxsrf", "sca_esv", "sca_upv", "gclid", "dclid", "fbclid"}
 
 
 def search_url_identity(url: str) -> tuple[str, str, tuple[tuple[str, str], ...], str]:
@@ -524,6 +524,9 @@ class GoogleSearchPage:
 
     def verified_result(self, expected: str) -> tuple[PageState, str]:
         snapshot = self.inspect_state()
+        state = snapshot.get("state")
+        if state in (PageState.CONSENT_REQUIRED.value, PageState.CAPTCHA_REQUIRED.value):
+            raise UserActionRequiredError(state)
         url = str(snapshot.get("href", ""))
         _, _, options, _ = search_url_identity(url)
         queries = [value for key, value in options if key == "q"]
@@ -532,7 +535,6 @@ class GoogleSearchPage:
             or " ".join(str(snapshot.get("query", "")).split()) != expected
         ):
             raise CaptureError("Google 결과 URL 또는 검색창이 요청한 검색식과 일치하지 않습니다.")
-        state = snapshot.get("state")
         if state not in (PageState.SEARCH_RESULTS.value, PageState.NO_RESULTS.value):
             raise CaptureError("캡처 중 검색결과 페이지 상태가 변경되었습니다.")
         return PageState(state), url

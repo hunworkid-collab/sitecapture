@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import re
@@ -78,6 +79,19 @@ def safe_component(value: str, *, max_length: int = 100) -> str:
     return cleaned
 
 
+def metadata_matches(path: Path, keyword: str, domain: str, query: str) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("keyword") == keyword
+        and data.get("domain") == domain
+        and data.get("query") == query
+    )
+
+
 def build_output_path(
     output_root: Path,
     *,
@@ -86,18 +100,28 @@ def build_output_path(
     keyword: str,
     overwrite: bool,
     write_metadata: bool = True,
+    query: str | None = None,
+    reserved: set[str] | None = None,
 ) -> Path:
     date_text = captured_at.strftime("%Y-%m-%d")
     directory = output_root / date_text / safe_component(domain, max_length=80)
-    base = directory / f"{date_text}_{safe_component(keyword)}.png"
-    metadata_exists = base.with_suffix(".json").exists()
-    if overwrite and (not metadata_exists or (write_metadata and base.exists())):
-        return base
-    if not base.exists() and not metadata_exists:
-        return base
-
-    for index in range(2, 10000):
-        candidate = base.with_name(f"{base.stem}_{index}{base.suffix}")
-        if not candidate.exists() and not candidate.with_suffix(".json").exists():
+    filename = safe_component(keyword)
+    if overwrite and not write_metadata and query is not None:
+        # JSON 없이도 재실행 순서나 파일시스템의 대소문자 구분에 영향을 받지 않는다.
+        identity = json.dumps([domain, keyword, query], ensure_ascii=False).encode("utf-8")
+        filename = f"{safe_component(keyword, max_length=87)}_{hashlib.sha256(identity).hexdigest()[:12]}"
+    base = directory / f"{date_text}_{filename}.png"
+    for index in range(1, 10000):
+        candidate = base if index == 1 else base.with_name(f"{base.stem}_{index}.png")
+        if reserved and str(candidate).casefold() in reserved:
+            continue
+        metadata = candidate.with_suffix(".json")
+        if not metadata.exists():
+            if not candidate.exists() or (index == 1 and overwrite and not write_metadata):
+                return candidate
+        elif (
+            overwrite and write_metadata and candidate.is_file() and query is not None
+            and metadata_matches(metadata, keyword, domain, query)
+        ):
             return candidate
     raise RuntimeError(f"동일 파일명 충돌이 너무 많습니다: {base}")

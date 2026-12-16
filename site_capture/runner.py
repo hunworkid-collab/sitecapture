@@ -20,6 +20,7 @@ from .manifest import ResultManifest
 from .models import CaptureRect, CaptureResult, PageState, RunConfig
 from .paths import build_output_path
 from .persistence import JobRepository, RunStatus, StoredJob
+from .persistence.models import StoredJobStatus
 from .query import build_search_jobs
 
 
@@ -40,12 +41,19 @@ class BatchRunner:
         self.run_id = run_id
         self.selected_job_ids = selected_job_ids
         self._current_state = BatchState.IDLE
+        self._saved_paths: set[str] = set()
         self._browser: tuple[ChromeSession, CdpConnection, GoogleSearchPage] | None = None
 
     def run(self) -> BatchSummary:
         work_items: list[tuple[int, str, str, str, StoredJob | None]] = []
+        self._saved_paths.clear()
 
         if self.repository is not None and self.run_id is not None:
+            if self.config.overwrite:
+                self._saved_paths.update(
+                    path.casefold()
+                    for _, _, path, _ in self.repository.job_display_rows(self.run_id) if path
+                )
             total, completed, succeeded, failed = self.repository.run_counts(self.run_id)
             summary = BatchSummary(
                 total=total,
@@ -53,11 +61,17 @@ class BatchRunner:
                 succeeded=succeeded,
                 failed=failed,
             )
-            pending_jobs = self.repository.pending_jobs(self.run_id)
+            pending_jobs = self.repository.pending_jobs(
+                self.run_id, include_failed=self.selected_job_ids is not None
+            )
             if self.selected_job_ids is not None:
                 pending_jobs = [
                     job for job in pending_jobs if job.id in self.selected_job_ids
                 ]
+                # 진행률에서는 재시도 대상을 빼되 DB의 오류는 각 항목이 시작될 때까지 보존한다.
+                retry_count = sum(job.status == StoredJobStatus.FAILED for job in pending_jobs)
+                summary.completed -= retry_count
+                summary.failed -= retry_count
             for job in pending_jobs:
                 work_items.append((job.sequence, job.keyword_original, job.domain, job.query, job))
         else:
@@ -112,6 +126,7 @@ class BatchRunner:
                         exc,
                     )
                     if self.repository is not None and self.run_id is not None:
+                        self._refresh_summary(summary)
                         summary.remaining = self.repository.pending_job_count(
                             self.run_id
                         )
@@ -159,9 +174,10 @@ class BatchRunner:
             return summary
         except RunCancelled:
             summary.stopped = True
-            summary.cancelled = max(0, summary.total - summary.completed)
             if self.repository is not None and self.run_id is not None:
                 self.repository.finish_run(self.run_id, stopped=True)
+                self._refresh_summary(summary)
+            summary.cancelled = max(0, summary.total - summary.completed)
             self._set_state(BatchState.STOPPED, f"중단됨: {summary.completed}/{summary.total}")
             return summary
         except Exception as exc:
@@ -171,6 +187,10 @@ class BatchRunner:
             raise
         finally:
             self._close_browser()
+
+    def _refresh_summary(self, summary: BatchSummary) -> None:
+        assert self.repository is not None and self.run_id is not None
+        summary.total, summary.completed, summary.succeeded, summary.failed = self.repository.run_counts(self.run_id)
 
     def _run_one_job(
         self,
@@ -219,6 +239,19 @@ class BatchRunner:
                         method="browser-restart",
                     ) from exc
 
+    def _write_csv(
+        self, manifest: ResultManifest, summary: BatchSummary,
+        row: dict[str, str | int], record_id: str | None,
+    ) -> None:
+        try:
+            csv_path = manifest.append_row(row, record_id)
+            if record_id is not None and self.repository is not None:
+                self.repository.confirm_csv(record_id)
+            self.callbacks.log(f"결과 CSV 기록: {csv_path}")
+        except Exception as csv_error:
+            summary.csv_failures += 1
+            self.callbacks.log(f"results.csv 기록 실패: {csv_error}")
+
     def _record_successful_job(
         self,
         manifest: ResultManifest,
@@ -230,20 +263,13 @@ class BatchRunner:
         stored_job: StoredJob | None,
         result: CaptureResult,
     ) -> None:
+        row = manifest.success_row(
+            sequence=sequence, keyword=keyword, domain=domain, query=query, result=result
+        )
+        record_id = None
         if stored_job is not None and self.repository is not None:
-            self.repository.mark_job_success(stored_job.id, result)
-        try:
-            csv_path = manifest.append_success(
-                sequence=sequence,
-                keyword=keyword,
-                domain=domain,
-                query=query,
-                result=result,
-            )
-            self.callbacks.log(f"결과 CSV 기록: {csv_path}")
-        except Exception as csv_error:
-            summary.csv_failures += 1
-            self.callbacks.log(f"results.csv 기록 실패: {csv_error}")
+            record_id = self.repository.mark_job_success(stored_job.id, result, csv_row=row)
+        self._write_csv(manifest, summary, row, record_id)
         summary.completed += 1
         summary.succeeded += 1
         summary.results.append(result)
@@ -274,20 +300,13 @@ class BatchRunner:
         stored_job: StoredJob | None,
         error: Exception,
     ) -> None:
+        row = manifest.failure_row(
+            sequence=sequence, keyword=keyword, domain=domain, query=query, error=error
+        )
+        record_id = None
         if stored_job is not None and self.repository is not None:
-            self.repository.mark_job_failed(stored_job.id, error)
-        try:
-            csv_path = manifest.append_failure(
-                sequence=sequence,
-                keyword=keyword,
-                domain=domain,
-                query=query,
-                error=error,
-            )
-            self.callbacks.log(f"실패 결과 CSV 기록: {csv_path}")
-        except Exception as csv_error:
-            summary.csv_failures += 1
-            self.callbacks.log(f"results.csv 기록 실패: {csv_error}")
+            record_id = self.repository.mark_job_failed(stored_job.id, error, csv_row=row)
+        self._write_csv(manifest, summary, row, record_id)
         summary.completed += 1
         summary.failed += 1
         message = str(error)
@@ -429,17 +448,7 @@ class BatchRunner:
             raise CaptureError(f"예상하지 못한 페이지 상태: {state.value}")
 
         self._checkpoint()
-        rect = self._capture_rect_after_user_action(page)
-        if rect.selector == "result-card-fallback":
-            self.callbacks.log(
-                "Google 기본 본문 선택자를 찾지 못해 검색결과 카드 기준으로 캡처 영역을 계산했습니다."
-            )
-        self._checkpoint()
-        state, search_url = page.verified_result(query)
-        png = capture_png(cdp, rect)
-        final_state, final_url = page.verified_result(query)
-        if final_state != state or search_url_identity(final_url) != search_url_identity(search_url):
-            raise CaptureError("캡처 중 검색결과가 변경되었습니다.")
+        rect, state, search_url, png = self._capture_verified(page, cdp, query)
         png_width, png_height = validate_png(png)
         digest = sha256_hex(png)
         captured_at = datetime.now().astimezone()
@@ -450,6 +459,8 @@ class BatchRunner:
             keyword=keyword,
             overwrite=self.config.overwrite,
             write_metadata=self.config.write_metadata,
+            query=query,
+            reserved=self._saved_paths,
         )
         self._checkpoint()
         metadata_path = destination.with_suffix(".json") if self.config.write_metadata else None
@@ -468,12 +479,26 @@ class BatchRunner:
             metadata_path=metadata_path,
         )
         save_capture(result, png, overwrite=self.config.overwrite)
+        self._saved_paths.add(str(destination).casefold())
         return result
 
-    def _capture_rect_after_user_action(self, page: GoogleSearchPage) -> CaptureRect:
+    def _capture_verified(
+        self, page: GoogleSearchPage, cdp: CdpConnection, query: str
+    ) -> tuple[CaptureRect, PageState, str, bytes]:
         while True:
             try:
-                return page.stable_main_rect()
+                rect = page.stable_main_rect()
+                if rect.selector == "result-card-fallback":
+                    self.callbacks.log(
+                        "Google 기본 본문 선택자를 찾지 못해 검색결과 카드 기준으로 캡처 영역을 계산했습니다."
+                    )
+                self._checkpoint()
+                state, search_url = page.verified_result(query)
+                png = capture_png(cdp, rect)
+                final_state, final_url = page.verified_result(query)
+                if final_state != state or search_url_identity(final_url) != search_url_identity(search_url):
+                    raise CaptureError("캡처 중 검색결과가 변경되었습니다.")
+                return rect, state, search_url, png
             except UserActionRequiredError as exc:
                 try:
                     state = PageState(str(exc))

@@ -29,7 +29,7 @@ from ..paths import (
     display_path,
 )
 from ..persistence import JobRepository
-from ..query import normalize_domains
+from ..query import build_search_jobs, normalize_domains
 from ..execution import BatchControl, BatchState, JobUpdate, BatchSummary
 from .execution_view import ExecutionView
 from .log_view import LogView
@@ -72,7 +72,7 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.addTab(self.settings_view, "설정")
         self._build_help_dialog()
         layout.addWidget(self.workspace_tabs, 1)
-        self.footer_label = QLabel("Copyright © HUNHUN")
+        self.footer_label = QLabel("Copyright © hun2")
         self.footer_label.setObjectName("appFooter")
         self.footer_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.footer_label)
@@ -243,8 +243,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _retry_csv(self) -> None:
         try:
-            recovery = ResultManifest(self.settings_view.output_directory()).retry_pending()
-        except (OSError, ValueError) as exc:
+            recovery = ResultManifest(self.settings_view.output_directory()).retry_pending(self._database())
+        except (OSError, ValueError, sqlite3.Error) as exc:
             QMessageBox.warning(self, "CSV 복구 실패", str(exc))
             return
         self._append_log(recovery.summary)
@@ -274,9 +274,9 @@ class MainWindow(QMainWindow):
         resume_run_id: str | None = None,
         resume_config: RunConfig | None = None,
         selected_job_ids: frozenset[str] | None = None,
-    ) -> None:
+    ) -> bool:
         if self._thread is not None and self._thread.isRunning():
-            return
+            return False
         try:
             if resume_config is not None:
                 config = resume_config
@@ -294,12 +294,12 @@ class MainWindow(QMainWindow):
                     domains=(config.domains[0],),
                     delay_between_jobs_seconds=0.0,
                 )
+            self._prepare_job_table(config)
         except (ValueError, OSError) as exc:
             show_validation_message(self, str(exc))
-            return
-        self._prepare_job_table(config)
+            return False
         self._fatal_error_text = ""
-        self._failed_job_count = 0
+        self._failed_job_count = len(selected_job_ids or ())
         self._remaining_job_count = 0
         self.execution_view.hide_completion()
         self.execution_view.set_retry_available(False)
@@ -338,6 +338,7 @@ class MainWindow(QMainWindow):
                 f"도메인 {len(config.domains)}개"
             )
         self._thread.start()
+        return True
 
     def _database(self) -> JobRepository:
         return JobRepository(application_data_directory() / "data" / "jobs.db")
@@ -349,6 +350,22 @@ class MainWindow(QMainWindow):
 
         try:
             repository = self._database()
+            roots = repository.pending_csv_roots()
+        except (OSError, sqlite3.Error) as exc:
+            self._append_log(f"작업 이력 확인 실패: {exc}")
+            return
+
+        for root in roots:
+            try:
+                recovery = ResultManifest(root).retry_pending(repository)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self._append_log(f"{root} · CSV 복구 실패: {exc}")
+                continue
+            self._append_log(f"{root} · {recovery.summary}")
+            for error in recovery.errors:
+                self._append_log(error)
+
+        try:
             run_id = repository.latest_resumable_run_id()
             if run_id is None:
                 return
@@ -368,6 +385,8 @@ class MainWindow(QMainWindow):
                 self._append_log(message)
             if not normalize_domains(saved_config.domains):
                 raise ValueError("저장된 작업에 검색 도메인이 없습니다.")
+            if not build_search_jobs(saved_config):
+                raise ValueError("저장된 작업에 검색할 키워드가 없습니다.")
             config = saved_config
         except ValueError as exc:
             invalid_reason = str(exc)
@@ -397,9 +416,9 @@ class MainWindow(QMainWindow):
             return
 
         self._apply_saved_config(config)
-        self._start(test_mode=False, resume_run_id=run_id, resume_config=config)
-        self._restore_saved_job_rows(repository, run_id)
-        self._on_progress_changed(completed, total, succeeded, failed)
+        if self._start(test_mode=False, resume_run_id=run_id, resume_config=config):
+            self._restore_saved_job_rows(repository, run_id)
+            self._on_progress_changed(completed, total, succeeded, failed)
 
     def _ask_resume_action(self, details: str, *, can_resume: bool) -> QMessageBox.ButtonRole:
         dialog = QMessageBox(self)
@@ -556,24 +575,21 @@ class MainWindow(QMainWindow):
         try:
             repository = self._database()
             config = repository.load_config(self._current_run_id)
-            if not normalize_domains(config.domains):
-                raise ValueError("저장된 작업에 검색 도메인이 없습니다.")
             failed_job_ids = repository.failed_job_ids(self._current_run_id)
-            retried = repository.retry_failed_jobs(self._current_run_id)
         except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
             QMessageBox.critical(self, "실패 작업 재실행 실패", str(exc))
             return
-        if retried == 0:
+        if not failed_job_ids:
             self.execution_view.set_retry_available(False)
             return
-        self._append_log(f"실패 작업 {retried}건 재실행 요청")
-        self._start(
+        if self._start(
             test_mode=False,
             resume_run_id=self._current_run_id,
             resume_config=config,
             selected_job_ids=failed_job_ids,
-        )
-        self._restore_saved_job_rows(repository, self._current_run_id)
+        ):
+            self._append_log(f"실패 작업 {len(failed_job_ids)}건 재실행 요청")
+            self._restore_saved_job_rows(repository, self._current_run_id)
 
     @Slot()
     def _resume_remaining_jobs(self) -> None:
@@ -591,12 +607,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "남은 작업 재개 실패", str(exc))
             return
         self._append_log(f"남은 작업 {remaining}건 이어서 실행 요청")
-        self._start(
+        if self._start(
             test_mode=False,
             resume_run_id=self._current_run_id,
             resume_config=config,
-        )
-        self._restore_saved_job_rows(repository, self._current_run_id)
+        ):
+            self._restore_saved_job_rows(repository, self._current_run_id)
 
     @Slot()
     def _confirm_user_action(self) -> None:
