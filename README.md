@@ -129,16 +129,29 @@ pyproject.toml  패키지 및 의존성 설정
 
 ## 빌드와 테스트
 
+빌드할 PC에서 가상환경에 빌드 도구를 한 번 설치합니다.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -e ".[build]"
-.\build_exe.bat
 ```
+
+단일 EXE를 만들려면 프로젝트 폴더에서 다음 명령을 실행합니다.
+
+```powershell
+.\build_exe.bat --onefile
+```
+
+생성된 `dist\SiteCapture.exe` 하나만 다른 Windows PC에 복사해 실행할 수 있습니다. Python은 포함되어 있으며, 검색과 캡처에는 Google Chrome 또는 Chromium이 필요합니다.
+
+기존 폴더 방식으로 빌드하려면 `.\build_exe.bat`를 옵션 없이 실행하고 `dist\SiteCapture\` 폴더 전체를 복사합니다. 두 방식 모두 빌드 직후 `--check-install`로 내장 글꼴을 확인합니다.
+
+자동화 테스트는 다음 명령으로 실행합니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-빌드 스크립트는 생성한 실행 파일을 `--check-install`로 실행해 내장 글꼴을 확인합니다. 설치된 Chrome으로 인터넷 없이 검색창 입력과 캡처를 검증할 수도 있습니다.
+설치된 Chrome으로 인터넷 없이 검색창 입력과 캡처를 검증할 수도 있습니다.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\integration_local_cdp.py

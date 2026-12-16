@@ -37,9 +37,11 @@ def load_a2z_font() -> str:
         )
 
     families = QFontDatabase.applicationFontFamilies(font_id)
-    if not families:
-        raise A2zFontLoadError("에이투지체 글꼴 패밀리 이름을 찾을 수 없습니다.")
-    return families[0]
+    # Windows와 FreeType은 같은 Regular 파일을 서로 다른 이름으로 등록한다.
+    for family in families:
+        if family in ("A2Z", "A2Z 4"):
+            return family
+    raise A2zFontLoadError(f"에이투지체 글꼴 패밀리를 찾을 수 없습니다: {families}")
 
 
 def install_exception_handler() -> None:
@@ -91,7 +93,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     if "--check-install" in sys.argv:
         try:
-            return 0 if load_a2z_font() == "A2Z" else 1
+            load_a2z_font()
+            return 0
         except A2zFontLoadError:
             return 1
     install_exception_handler()
