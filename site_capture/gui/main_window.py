@@ -72,7 +72,7 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.addTab(self.settings_view, "설정")
         self._build_help_dialog()
         layout.addWidget(self.workspace_tabs, 1)
-        self.footer_label = QLabel("Copyright © HUNHUN")
+        self.footer_label = QLabel("Copyright © hun2")
         self.footer_label.setObjectName("appFooter")
         self.footer_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.footer_label)

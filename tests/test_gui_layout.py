@@ -31,7 +31,7 @@ class MainWindowLayoutTests(unittest.TestCase):
         self.assertTrue(window.help_dialog.isModal())
         self.assertIn("캡처 시작", window.help_actions_label.text())
         self.assertIn("Chrome 확인 완료", window.help_actions_label.text())
-        self.assertEqual(window.footer_label.text(), "Copyright © HUNHUN")
+        self.assertEqual(window.footer_label.text(), "Copyright © hun2")
         self.assertTrue(
             window.footer_label.alignment() & Qt.AlignmentFlag.AlignHCenter
         )
